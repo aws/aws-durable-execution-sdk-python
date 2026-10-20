@@ -7,17 +7,66 @@ import random
 import string
 from dataclasses import dataclass, field
 from enum import Enum, StrEnum
-from typing import TYPE_CHECKING, Generic, TypeVar, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Generic, Literal, TypeVar, cast
 
 from aws_durable_execution_sdk_python.exceptions import ValidationError
+
+
+class DistributedMapStatus(Enum):
+    SUCCEEDED = "SUCCEEDED"
+    FAILED = "FAILED"
+    STOPPED = "STOPPED"
+    TIMED_OUT = "TIMED_OUT"
+
+
+class DistributedMapItemStatus(Enum):
+    """Terminal status of a single map run item."""
+
+    SUCCEEDED = "SUCCEEDED"
+    FAILED = "FAILED"
+    UNKNOWN_TO_SDK_VERSION = "UNKNOWN_TO_SDK_VERSION"
+
+
+class DistributedMapSourceFormat(Enum):
+    JSON_LINES = "JSON_LINES"
+    JSON_ARRAY = "JSON_ARRAY"
+    CSV = "CSV"
+
+
+class DistributedMapS3SourceType(Enum):
+    """What an S3 distributed map source reads."""
+
+    OBJECT = "OBJECT"
+    LISTED_OBJECT_METADATA = "LISTED_OBJECT_METADATA"
+    LISTED_OBJECTS = "LISTED_OBJECTS"
+
+
+class ProcessorResponseMode(Enum):
+    """How a processor function reports item outcomes."""
+
+    BATCH = "BATCH"
+    ITEM_OUTCOMES = "ITEM_OUTCOMES"
+
+
+class DistributedMapCsvDelimiter(Enum):
+    """Column delimiter for a CSV distributed map source."""
+
+    COMMA = "COMMA"
+    PIPE = "PIPE"
+    SEMICOLON = "SEMICOLON"
+    SPACE = "SPACE"
+    TAB = "TAB"
 
 
 P = TypeVar("P")  # Payload type
 R = TypeVar("R")  # Result type
 T = TypeVar("T")
+ItemOutput = TypeVar("ItemOutput")  # Map run item output type
+ItemT = TypeVar("ItemT")  # Map run source item type
+StateT = TypeVar("StateT")  # Reader source state type
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Sequence
 
     from aws_durable_execution_sdk_python.retries import RetryDecision
     from aws_durable_execution_sdk_python.serdes import SerDes
@@ -650,6 +699,637 @@ class StepConfig:
         if not is_set:
             object.__setattr__(self, "step_semantics", StepSemantics.AT_LEAST_ONCE)
         object.__setattr__(self, "_step_semantics_set", is_set)
+
+
+# region map run configuration
+
+
+@dataclass(frozen=True)
+class S3Uri:
+    """A parsed ``s3://bucket/path`` URI."""
+
+    bucket: str
+    path: str | None = None
+
+    @classmethod
+    def parse(cls, uri: str) -> S3Uri:
+        """Parse an ``s3://bucket/path`` URI, rejecting any other scheme."""
+        if not uri.startswith("s3://"):
+            msg = f"S3 URI must start with s3://, got: {uri}"
+            raise ValidationError(msg)
+        bucket, _, path = uri.removeprefix("s3://").partition("/")
+        if not bucket:
+            msg = f"Invalid S3 URI: {uri}"
+            raise ValidationError(msg)
+        return cls(bucket=bucket, path=path or None)
+
+
+def _validate_bucket_owner(value: str | None) -> None:
+    """Validate an expected bucket owner is a 12-digit account id."""
+    if value is not None and (
+        len(value) != 12 or not (value.isascii() and value.isdigit())  # noqa: PLR2004
+    ):
+        msg = f"expected_bucket_owner must be a 12-digit account id, got: {value}"
+        raise ValidationError(msg)
+
+
+def _validate_columns(name: str, columns: list[str] | None) -> None:
+    """Validate a CSV columns/headers list is non-empty and has no duplicates."""
+    if columns is None:
+        return
+    if len(columns) == 0:
+        msg = f"{name} must be non-empty"
+        raise ValidationError(msg)
+    if len(set(columns)) != len(columns):
+        msg = f"{name} must not contain duplicates"
+        raise ValidationError(msg)
+
+
+def _validate_function_name(name: str) -> None:
+    """Validate a Lambda function reference is present."""
+    if not name:
+        msg = "function name must be non-empty"
+        raise ValidationError(msg)
+
+
+def _validate_not_bool(name: str, value: object) -> None:
+    """Reject a bool, which passes as an int but reaches the wire as true or false."""
+    if isinstance(value, bool):
+        msg = f"{name} must be a number, not a bool, got: {value!r}"
+        raise ValidationError(msg)
+
+
+@dataclass(frozen=True)
+class ToleratedFailureCount:
+    """Abort once this many items have permanently failed."""
+
+    tolerated_failure_count: int
+
+    def __post_init__(self) -> None:
+        _validate_not_bool("tolerated_failure_count", self.tolerated_failure_count)
+        if self.tolerated_failure_count < 0:
+            msg = (
+                "tolerated_failure_count must be non-negative, got: "
+                f"{self.tolerated_failure_count}"
+            )
+            raise ValidationError(msg)
+
+
+@dataclass(frozen=True)
+class ToleratedFailurePercentage:
+    """Abort once the failure rate exceeds this percentage."""
+
+    tolerated_failure_percentage: int | float
+    minimum_sample_size: int | None = None
+
+    def __post_init__(self) -> None:
+        _validate_not_bool(
+            "tolerated_failure_percentage", self.tolerated_failure_percentage
+        )
+        _validate_not_bool("minimum_sample_size", self.minimum_sample_size)
+        if not 0 <= self.tolerated_failure_percentage <= 100:  # noqa: PLR2004
+            msg = (
+                "tolerated_failure_percentage must be between 0 and 100, got: "
+                f"{self.tolerated_failure_percentage}"
+            )
+            raise ValidationError(msg)
+        if self.minimum_sample_size is not None and self.minimum_sample_size < 1:
+            msg = (
+                "minimum_sample_size must be at least 1, got: "
+                f"{self.minimum_sample_size}"
+            )
+            raise ValidationError(msg)
+
+
+DistributedMapCompletion = ToleratedFailureCount | ToleratedFailurePercentage
+
+
+class DistributedMapCompletionConfig:
+    """Factories for a map run's failure tolerance."""
+
+    @staticmethod
+    def failure_count(count: int) -> ToleratedFailureCount:
+        """Abort once this many items have permanently failed."""
+        return ToleratedFailureCount(tolerated_failure_count=count)
+
+    @staticmethod
+    def failure_percentage(
+        percentage: int | float, *, minimum_sample_size: int | None = None
+    ) -> ToleratedFailurePercentage:
+        """Abort once the failure rate exceeds this percentage."""
+        return ToleratedFailurePercentage(
+            tolerated_failure_percentage=percentage,
+            minimum_sample_size=minimum_sample_size,
+        )
+
+
+@dataclass(frozen=True)
+class DistributedMapProcessorRetryConfig:
+    """Retry policy applied to each failing item of a map run."""
+
+    UNLIMITED: ClassVar[Literal["unlimited"]] = "unlimited"
+
+    max_retry_attempts: int | Literal["unlimited"] | None = None
+    max_retry_duration: Duration | None = None
+
+    def __post_init__(self) -> None:
+        attempts = self.max_retry_attempts
+        # max_retry_attempts reaches the wire as an int or as UNLIMITED, so anything
+        # else is rejected here. A bool is an int in Python, so it is named on its
+        # own: the wire would carry it as true or false.
+        if (
+            attempts is not None
+            and attempts != self.UNLIMITED
+            and (
+                isinstance(attempts, bool)
+                or not isinstance(attempts, int)
+                or attempts < 0
+            )
+        ):
+            msg = (
+                "max_retry_attempts must be a non-negative integer or "
+                "DistributedMapProcessorRetryConfig.UNLIMITED, "
+                f"got: {attempts!r}"
+            )
+            raise ValidationError(msg)
+
+
+@dataclass(frozen=True)
+class DistributedMapProcessor:
+    """Processor configuration for a map run."""
+
+    function_name: str
+    response_mode: ProcessorResponseMode = ProcessorResponseMode.BATCH
+    batch_size: int | None = None
+    retry: DistributedMapProcessorRetryConfig | None = None
+    durable_execution_name_prefix: str | None = None
+
+    def __post_init__(self) -> None:
+        _validate_function_name(self.function_name)
+        _validate_not_bool("batch_size", self.batch_size)
+        if self.batch_size is not None and self.batch_size < 1:
+            msg = f"batch_size must be at least 1, got: {self.batch_size}"
+            raise ValidationError(msg)
+        if self.durable_execution_name_prefix == "":
+            msg = "durable_execution_name_prefix must be non-empty"
+            raise ValidationError(msg)
+
+    @classmethod
+    def report_batch_outcome(
+        cls,
+        name: str,
+        *,
+        batch_size: int | None = None,
+        retry: DistributedMapProcessorRetryConfig | None = None,
+        durable_execution_name_prefix: str | None = None,
+    ) -> DistributedMapProcessor:
+        """Processor that reports one outcome for the whole batch. Items have no outputs."""
+        return cls(
+            function_name=name,
+            response_mode=ProcessorResponseMode.BATCH,
+            batch_size=batch_size,
+            retry=retry,
+            durable_execution_name_prefix=durable_execution_name_prefix,
+        )
+
+    @classmethod
+    def report_item_outcomes(
+        cls,
+        name: str,
+        *,
+        batch_size: int | None = None,
+        retry: DistributedMapProcessorRetryConfig | None = None,
+        durable_execution_name_prefix: str | None = None,
+    ) -> DistributedMapProcessor:
+        """Processor that may report a failure or an output per item. Unlisted items succeed."""
+        return cls(
+            function_name=name,
+            response_mode=ProcessorResponseMode.ITEM_OUTCOMES,
+            batch_size=batch_size,
+            retry=retry,
+            durable_execution_name_prefix=durable_execution_name_prefix,
+        )
+
+
+def _parse_delimiter(
+    value: str | DistributedMapCsvDelimiter,
+) -> DistributedMapCsvDelimiter:
+    """Normalize a delimiter passed as a string or enum member."""
+    if isinstance(value, DistributedMapCsvDelimiter):
+        return value
+    try:
+        return DistributedMapCsvDelimiter(value)
+    except ValueError:
+        allowed = ", ".join(d.value for d in DistributedMapCsvDelimiter)
+        msg = f"delimiter must be one of ({allowed}), got: {value!r}"
+        raise ValidationError(msg) from None
+
+
+@dataclass(frozen=True)
+class S3ObjectSource:
+    """A single S3 object read in the given format."""
+
+    bucket: str
+    key: str
+    fmt: DistributedMapSourceFormat
+    delimiter: DistributedMapCsvDelimiter | None = None
+    headers: list[str] | None = None
+    expected_bucket_owner: str | None = None
+
+    def __post_init__(self) -> None:
+        _validate_bucket_owner(self.expected_bucket_owner)
+        _validate_columns("headers", self.headers)
+
+
+@dataclass(frozen=True)
+class S3ListedObjectsSource:
+    """Every S3 object under a key prefix, read in the given format."""
+
+    bucket: str
+    key_prefix: str
+    fmt: DistributedMapSourceFormat
+    delimiter: DistributedMapCsvDelimiter | None = None
+    headers: list[str] | None = None
+    expected_bucket_owner: str | None = None
+
+    def __post_init__(self) -> None:
+        _validate_bucket_owner(self.expected_bucket_owner)
+        _validate_columns("headers", self.headers)
+
+
+@dataclass(frozen=True)
+class S3ListedObjectMetadataSource:
+    """The S3 objects under a key prefix, listed without reading their contents."""
+
+    bucket: str
+    key_prefix: str
+    expected_bucket_owner: str | None = None
+
+    def __post_init__(self) -> None:
+        _validate_bucket_owner(self.expected_bucket_owner)
+
+
+S3Source = S3ObjectSource | S3ListedObjectsSource | S3ListedObjectMetadataSource
+
+
+@dataclass(frozen=True)
+class ReaderSource:
+    """Resolved reader-function source."""
+
+    function_name: str
+    initial_state: Any = None
+    state_serdes: SerDes | None = None  # None = DEFAULT_JSON_SERDES
+
+    def __post_init__(self) -> None:
+        _validate_function_name(self.function_name)
+
+
+@dataclass(frozen=True)
+class InlineSource:
+    """Resolved inline source."""
+
+    items: list[Any]
+    serdes: SerDes[Any] | None = None  # None = DEFAULT_JSON_SERDES
+
+
+DistributedMapSourceDefinition = InlineSource | S3Source | ReaderSource
+
+
+@dataclass(frozen=True)
+class DistributedMapSource:
+    """Source configuration for a map run."""
+
+    definition: DistributedMapSourceDefinition
+    max_items: int | None = None
+
+    def __post_init__(self) -> None:
+        _validate_not_bool("max_items", self.max_items)
+        if self.max_items is not None and self.max_items < 1:
+            msg = f"max_items must be at least 1, got: {self.max_items}"
+            raise ValidationError(msg)
+
+    @classmethod
+    def inline(
+        cls,
+        items: Sequence[ItemT],
+        *,
+        serdes: SerDes[ItemT] | None = None,
+        max_items: int | None = None,
+    ) -> DistributedMapSource:
+        """An in-memory list of items embedded in the start checkpoint.
+
+        ``serdes`` serializes each item here, before the map run exists. The
+        processor deserializes it later under a different context. So the serdes
+        must write a payload it can read back without the context it wrote
+        under. See ``aws_durable_execution_sdk_python.serdes``.
+
+        ``ItemT`` ties the items to ``serdes``, so a serdes written for another
+        type is rejected before the call runs.
+        """
+        return cls(
+            definition=InlineSource(items=list(items), serdes=serdes),
+            max_items=max_items,
+        )
+
+    @classmethod
+    def s3_json_lines(
+        cls,
+        uri: str,
+        *,
+        expected_bucket_owner: str | None = None,
+        max_items: int | None = None,
+    ) -> DistributedMapSource:
+        """Read a single object, treating each line as an item."""
+        parsed_uri = S3Uri.parse(uri)
+        bucket, key = parsed_uri.bucket, parsed_uri.path
+        if key is None:
+            msg = "s3_json_lines requires an S3 object key"
+            raise ValidationError(msg)
+        return cls(
+            definition=S3ObjectSource(
+                bucket=bucket,
+                key=key,
+                fmt=DistributedMapSourceFormat.JSON_LINES,
+                expected_bucket_owner=expected_bucket_owner,
+            ),
+            max_items=max_items,
+        )
+
+    @classmethod
+    def s3_json_array(
+        cls,
+        uri: str,
+        *,
+        expected_bucket_owner: str | None = None,
+        max_items: int | None = None,
+    ) -> DistributedMapSource:
+        """Read a single object holding a JSON array, treating each element as an item."""
+        parsed_uri = S3Uri.parse(uri)
+        bucket, key = parsed_uri.bucket, parsed_uri.path
+        if key is None:
+            msg = "s3_json_array requires an S3 object key"
+            raise ValidationError(msg)
+        return cls(
+            definition=S3ObjectSource(
+                bucket=bucket,
+                key=key,
+                fmt=DistributedMapSourceFormat.JSON_ARRAY,
+                expected_bucket_owner=expected_bucket_owner,
+            ),
+            max_items=max_items,
+        )
+
+    @classmethod
+    def s3_csv(
+        cls,
+        uri: str,
+        *,
+        headers: Sequence[str] | None = None,
+        delimiter: str | DistributedMapCsvDelimiter = DistributedMapCsvDelimiter.COMMA,
+        expected_bucket_owner: str | None = None,
+        max_items: int | None = None,
+    ) -> DistributedMapSource:
+        """Read a single object, treating each record as an item."""
+        parsed_uri = S3Uri.parse(uri)
+        bucket, key = parsed_uri.bucket, parsed_uri.path
+        if key is None:
+            msg = "s3_csv requires an S3 object key"
+            raise ValidationError(msg)
+        return cls(
+            definition=S3ObjectSource(
+                bucket=bucket,
+                key=key,
+                fmt=DistributedMapSourceFormat.CSV,
+                delimiter=_parse_delimiter(delimiter),
+                headers=list(headers) if headers is not None else None,
+                expected_bucket_owner=expected_bucket_owner,
+            ),
+            max_items=max_items,
+        )
+
+    @classmethod
+    def s3_objects(
+        cls,
+        prefix_uri: str,
+        *,
+        expected_bucket_owner: str | None = None,
+        max_items: int | None = None,
+    ) -> DistributedMapSource:
+        """Read each object under a prefix as one item, without reading its contents."""
+        parsed_uri = S3Uri.parse(prefix_uri)
+        bucket, prefix = parsed_uri.bucket, parsed_uri.path
+        return cls(
+            definition=S3ListedObjectMetadataSource(
+                bucket=bucket,
+                key_prefix=prefix or "",
+                expected_bucket_owner=expected_bucket_owner,
+            ),
+            max_items=max_items,
+        )
+
+    @classmethod
+    def s3_flattened_json_lines(
+        cls,
+        prefix_uri: str,
+        *,
+        expected_bucket_owner: str | None = None,
+        max_items: int | None = None,
+    ) -> DistributedMapSource:
+        """Read every object under a prefix, treating each line as an item."""
+        parsed_uri = S3Uri.parse(prefix_uri)
+        bucket, prefix = parsed_uri.bucket, parsed_uri.path
+        return cls(
+            definition=S3ListedObjectsSource(
+                bucket=bucket,
+                key_prefix=prefix or "",
+                fmt=DistributedMapSourceFormat.JSON_LINES,
+                expected_bucket_owner=expected_bucket_owner,
+            ),
+            max_items=max_items,
+        )
+
+    @classmethod
+    def s3_flattened_json_array(
+        cls,
+        prefix_uri: str,
+        *,
+        expected_bucket_owner: str | None = None,
+        max_items: int | None = None,
+    ) -> DistributedMapSource:
+        """Read every object under a prefix, treating each array element as an item."""
+        parsed_uri = S3Uri.parse(prefix_uri)
+        bucket, prefix = parsed_uri.bucket, parsed_uri.path
+        return cls(
+            definition=S3ListedObjectsSource(
+                bucket=bucket,
+                key_prefix=prefix or "",
+                fmt=DistributedMapSourceFormat.JSON_ARRAY,
+                expected_bucket_owner=expected_bucket_owner,
+            ),
+            max_items=max_items,
+        )
+
+    @classmethod
+    def s3_flattened_csv(
+        cls,
+        prefix_uri: str,
+        *,
+        headers: Sequence[str] | None = None,
+        delimiter: str | DistributedMapCsvDelimiter = DistributedMapCsvDelimiter.COMMA,
+        expected_bucket_owner: str | None = None,
+        max_items: int | None = None,
+    ) -> DistributedMapSource:
+        """Read every object under a prefix, treating each record as an item."""
+        parsed_uri = S3Uri.parse(prefix_uri)
+        bucket, prefix = parsed_uri.bucket, parsed_uri.path
+        return cls(
+            definition=S3ListedObjectsSource(
+                bucket=bucket,
+                key_prefix=prefix or "",
+                fmt=DistributedMapSourceFormat.CSV,
+                delimiter=_parse_delimiter(delimiter),
+                headers=list(headers) if headers is not None else None,
+                expected_bucket_owner=expected_bucket_owner,
+            ),
+            max_items=max_items,
+        )
+
+    @classmethod
+    def reader_function(
+        cls,
+        name: str,
+        *,
+        initial_state: StateT | None = None,
+        state_serdes: SerDes[StateT] | None = None,
+        max_items: int | None = None,
+    ) -> DistributedMapSource:
+        """Page items from a customer-supplied reader Lambda function.
+
+        ``StateT`` ties ``initial_state`` to ``state_serdes``. The initial state
+        is serialized when the run is configured, so a mismatched serdes would
+        otherwise receive it before the run starts.
+        """
+        return cls(
+            definition=ReaderSource(
+                function_name=name,
+                initial_state=initial_state,
+                state_serdes=state_serdes,
+            ),
+            max_items=max_items,
+        )
+
+
+@dataclass(frozen=True)
+class SuccessDestination:
+    """S3 destination for succeeded items."""
+
+    bucket: str
+    prefix: str
+    include_input: bool = False
+    include_output: bool = True
+    expected_bucket_owner: str | None = None
+
+    def __post_init__(self) -> None:
+        _validate_bucket_owner(self.expected_bucket_owner)
+        if not (self.include_input or self.include_output):
+            msg = "success destination must include input or output"
+            raise ValidationError(msg)
+
+
+@dataclass(frozen=True)
+class FailureDestination:
+    """S3 destination for permanently-failed items."""
+
+    bucket: str
+    prefix: str
+    include_input: bool = True
+    include_error: bool = True
+    expected_bucket_owner: str | None = None
+
+    def __post_init__(self) -> None:
+        _validate_bucket_owner(self.expected_bucket_owner)
+        if not (self.include_input or self.include_error):
+            msg = "failure destination must include input or error"
+            raise ValidationError(msg)
+
+
+class DistributedMapDestination:
+    """Factories for the destinations a map run writes item records to."""
+
+    @staticmethod
+    def s3_successes(
+        prefix_uri: str,
+        *,
+        include_input: bool = False,
+        include_output: bool = True,
+        expected_bucket_owner: str | None = None,
+    ) -> SuccessDestination:
+        """Route succeeded item records to an S3 prefix."""
+        parsed_uri = S3Uri.parse(prefix_uri)
+        return SuccessDestination(
+            bucket=parsed_uri.bucket,
+            prefix=parsed_uri.path or "",
+            include_input=include_input,
+            include_output=include_output,
+            expected_bucket_owner=expected_bucket_owner,
+        )
+
+    @staticmethod
+    def s3_failures(
+        prefix_uri: str,
+        *,
+        include_input: bool = True,
+        include_error: bool = True,
+        expected_bucket_owner: str | None = None,
+    ) -> FailureDestination:
+        """Route permanently-failed item records to an S3 prefix."""
+        parsed_uri = S3Uri.parse(prefix_uri)
+        return FailureDestination(
+            bucket=parsed_uri.bucket,
+            prefix=parsed_uri.path or "",
+            include_input=include_input,
+            include_error=include_error,
+            expected_bucket_owner=expected_bucket_owner,
+        )
+
+
+@dataclass(frozen=True)
+class DistributedMapDestinationConfig:
+    """Destination routing for map run results."""
+
+    on_success: SuccessDestination | None = None
+    on_failure: FailureDestination | None = None
+
+
+@dataclass(frozen=True)
+class DistributedMapConfig:
+    """Configuration for map run operations."""
+
+    destination: DistributedMapDestinationConfig | None = None
+    # None tolerates no item failure, so the first permanent item failure fails
+    # the run. Use DistributedMapCompletionConfig.failure_percentage(100) to
+    # tolerate every failure.
+    completion_config: DistributedMapCompletion | None = None
+    timeout: Duration | None = None
+
+    def __post_init__(self) -> None:
+        if self.timeout is not None and self.timeout.to_seconds() <= 0:
+            msg = f"timeout must be positive, got: {self.timeout.to_seconds()}s"
+            raise ValidationError(msg)
+
+
+@dataclass(frozen=True)
+class DistributedMapResultConfig(DistributedMapConfig, Generic[ItemOutput]):
+    """Configuration that collects per-item results inline.
+
+    Passing this instead of ``DistributedMapConfig`` makes ``ctx.distributed_map``
+    return a ``DistributedMapResult``, which carries the per-item outcomes.
+    """
+
+    result_serdes: SerDes[ItemOutput] | None = None  # None = DEFAULT_JSON_SERDES
+
+
+# endregion map run configuration
 
 
 @dataclass(frozen=True)
