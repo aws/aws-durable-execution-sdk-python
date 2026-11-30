@@ -5,7 +5,6 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from dataclasses import asdict
-from inspect import signature
 from itertools import count
 import io
 import json
@@ -162,19 +161,14 @@ def test_seal_counts_successful_observations_in_publication_order(producer):
 def check_seal_with_installed_consumer(rows, *, valid):
     from aws_durable_execution_conformance_tests.lmi import source_evidence
 
-    validator = getattr(source_evidence, "ledger_seal_status", None)
-    if validator is None:
-        # The published workflow still uses a consumer without seal support.
-        return
     launch = {
         "marker": rows[0]["marker"],
         "arn": rows[0]["execution"],
         "native_requests": [rows[0]["request"]],
     }
-    if "launches" in signature(validator).parameters:
-        known, missing, errors = validator(rows, {}, [launch], set())
-    else:
-        known, missing, errors = validator(rows, {})
+    known, missing, errors = source_evidence.ledger_seal_status(
+        rows, {}, [launch], set()
+    )
     assert known == {rows[0]["request"]}
     assert not missing
     assert bool(errors) is not valid

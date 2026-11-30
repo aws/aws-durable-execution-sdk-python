@@ -1,6 +1,6 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Bootstrap the pinned shared harness and run it with the Python adapter."""
+"""Bootstrap the pinned shared harness and run it for the Python fixture."""
 
 from __future__ import annotations
 import argparse
@@ -68,7 +68,6 @@ def make_manifest(
     from aws_durable_execution_conformance_tests.lmi.runner import (
         make_manifest as shared_manifest,
     )
-    from lmi_tests.shared_contract import configuration_identity
 
     core_wheels = {
         name: digest
@@ -81,22 +80,15 @@ def make_manifest(
         deployment,
         coverage,
         directory,
-        runtime="python",
         artifact_id="sha256:" + next(iter(core_wheels.values())),
         conformance_revision=CONFORMANCE_REVISION,
-        configuration_identity=configuration_identity,
     )
 
 
 def run(deployment: Mapping[str, Any], directory: Path) -> int:
     from aws_durable_execution_conformance_tests.lmi.runner import run as shared_run
 
-    return shared_run(
-        deployment,
-        directory,
-        manifest_factory=make_manifest,
-        adapter_name="lmi_tests.shared_adapter:create_adapter",
-    )
+    return shared_run(deployment, directory, manifest_factory=make_manifest)
 
 
 def cleanup(deployment: Mapping[str, Any], directory: Path | None) -> int:
@@ -122,24 +114,16 @@ def cleanup_inputs(
     # The journal beside the supplied link owns the requested recovery.
     if (supplied_artifacts / "deployment-update.json").is_file():
         artifacts = supplied_artifacts
-    journal = artifacts / "deployment-update.json"
-    pending_update = journal.is_file()
-    loader = getattr(shared_deployment, "load_cleanup_manifest", None)
-    if loader is None and pending_update:
-        raise CollectionError(
-            "Use the deployment's conformance revision to recover its journal"
+    pending_update = (artifacts / "deployment-update.json").is_file()
+    if expected_run:
+        deployment = shared_deployment.load_cleanup_manifest(
+            artifacts, expected_run, active_manifest=manifest
         )
-    if loader is not None and expected_run:
-        deployment = loader(artifacts, expected_run, active_manifest=manifest)
     else:
         deployment = json.loads(manifest.read_text())
 
+    # load_cleanup_manifest already rejects a deployment from another run.
     run = deployment.get("run")
-    if expected_run and run != expected_run:
-        raise CollectionError("Deployment manifest belongs to a different CI run")
-    if loader is None:
-        return deployment, output or artifacts / "shared"
-
     if output is None and deployment.get("deploymentArtifactDirectory") != str(
         artifacts
     ):

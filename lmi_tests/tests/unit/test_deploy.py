@@ -111,7 +111,7 @@ def test_collection_checks_active_run_before_constructing_cloud(
     diagnostic,
 ):
     from aws_durable_execution_conformance_tests.lmi.errors import CollectionError
-    from lmi_tests import cloud
+    from aws_durable_execution_conformance_tests.lmi import cloud
 
     manifest = {"run": manifest_run, "functions": functions}
     (tmp_path / "manifest.json").write_text(json.dumps(manifest))
@@ -136,7 +136,7 @@ def test_collection_checks_active_run_before_constructing_cloud(
         transport.assert_not_called()
     else:
         deploy.main()
-        transport.assert_called_once_with(manifest)
+        transport.assert_called_once_with(manifest, artifacts_dir=tmp_path)
         transport.return_value.collect.assert_called_once_with()
 
 

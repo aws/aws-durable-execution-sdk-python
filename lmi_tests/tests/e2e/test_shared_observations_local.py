@@ -6,6 +6,7 @@ import json
 
 import pytest
 from collections import Counter
+from unittest.mock import Mock
 
 from aws_durable_execution_sdk_python_testing import DurableFunctionTestRunner
 from lmi_tests import fixture
@@ -165,7 +166,34 @@ def test_warm_invocation_observes_late_work_under_its_original_request(monkeypat
     assert any(event["phase"] == "SEALED" for event in owner_rows) == bool(owner_exits)
 
 
-@pytest.mark.parametrize("lost_phase", ["WRAPPER_ENTER", "USER_EXIT", "STORED_FAILURE"])
+def test_lost_wrapper_enter_fails_the_invocation_before_user_code(monkeypatch):
+    ledger = install_ledger(monkeypatch)
+    put = ledger.put_object
+    attempts = []
+
+    def store(**kwargs):
+        if json.loads(kwargs["Body"])["phase"] == "WRAPPER_ENTER":
+            attempts.append(kwargs["Key"])
+            raise OSError("evidence store unavailable")
+        return put(**kwargs)
+
+    monkeypatch.setattr(ledger, "put_object", store)
+    workflow = Mock(side_effect=AssertionError("user code ran"))
+    monkeypatch.setattr(fixture, "workflow", workflow)
+    with DurableFunctionTestRunner(handler=fixture.handler) as runner:
+        arn = runner.run_async(
+            input=json.dumps(shared_payload("success")), execution_timeout=5
+        )
+        # The local runner retries a failed invocation only after a 5 s backoff,
+        # so this window holds exactly the first invocation.
+        with pytest.raises(TimeoutError):
+            runner.wait_for_result(arn, timeout=2)
+    assert len(attempts) == 1
+    workflow.assert_not_called()
+    assert not ledger.records()
+
+
+@pytest.mark.parametrize("lost_phase", ["USER_EXIT", "STORED_FAILURE"])
 def test_source_write_failure_preserves_real_suspend_and_resume(
     monkeypatch, lost_phase
 ):

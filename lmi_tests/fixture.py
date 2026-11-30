@@ -146,6 +146,15 @@ class Trace:
         with self.lock:
             return self._publish_record(phase, **fields)
 
+    def emit_required(self, phase, **fields):
+        """Publish a record that must be durable before the durable wrapper runs.
+
+        Unlike ``emit``, a failed publication raises, so the caller can fail the
+        invocation instead of continuing without the record.
+        """
+        with self.lock:
+            return self._write_record(phase, **fields)
+
     def _publish_record(self, phase: str, **fields: Any) -> dict[str, Any]:
         with self.state_lock:
             # Once a pre-seal record is lost, further evidence uploads cannot
@@ -435,11 +444,10 @@ class Trace:
 
 @dataclass(frozen=True)
 class FixtureObserverFactory:
-    bind: Callable[[dict[str, Any]], Trace]
+    trace: Trace
 
     def create_plugin(self, info: InvocationStartInfo) -> DurableInstrumentationPlugin:
-        trace = self.bind(info.execution_input)
-        return trace.observer
+        return self.trace.observer
 
 
 class ObservedClient:
@@ -450,33 +458,15 @@ class ObservedClient:
     error. A failed record leaves a publication gap and prevents a new seal.
     """
 
-    def __init__(self, client, trace=None):
+    def __init__(self, client, trace):
         self.client, self.trace = client, trace
-        self.initial_polls: list[tuple[float, float]] = []
 
     def _record(self, phase, kind, emitted=None, *, prepublished=False, **observed):
         if not prepublished:
             self.trace.emit(phase, **(emitted or {}), time=observed["atMs"] / 1000)
         self.trace.observe(kind, **observed)
 
-    def bind_trace(self, trace) -> None:
-        self.trace = trace
-        for start, end in self.initial_polls:
-            call_id = self.trace.next_call_id("poll")
-            self._record("POLL_CALL", "poll_call", callId=call_id, atMs=start)
-            self._record("POLL_EXIT", "poll_exit", callId=call_id, atMs=end)
-        self.initial_polls.clear()
-
     def get_execution_state(self, **kwargs):
-        if self.trace is None:
-            # The SDK owns pagination. Until its start hook exposes the input,
-            # retain only the bootstrap poll times, never transport responses.
-            start = time.time_ns() / 1_000_000
-            try:
-                return self.client.get_execution_state(**kwargs)
-            finally:
-                self.initial_polls.append((start, time.time_ns() / 1_000_000))
-
         with self.trace.publishing() as sealed:
             call_id = self.trace.next_call_id("poll")
             if sealed:
@@ -565,17 +555,15 @@ def workflow(event, context, trace):
             return result
 
 
+# Entry points that binding.json may map shared catalog scenarios onto.
+FIXTURES = frozenset(
+    {"success", "failure", "barrier", "deadline", "replay", "warm-owner", "warm-probe"}
+)
+
+
 def run_workflow(event, context, trace):
     marker, scenario = event["marker"], event["scenario"]
-    if scenario not in {
-        "success",
-        "failure",
-        "barrier",
-        "deadline",
-        "replay",
-        "warm-owner",
-        "warm-probe",
-    }:
+    if scenario not in FIXTURES:
         raise ValueError(f"Unsupported lifecycle fixture: {scenario}")
     try:
         value = context.step(lambda s: trace.body("success", marker, s), name="success")
@@ -863,50 +851,52 @@ def handler(event, context):
         else DurableExecutionInvocationInput.from_json_dict(event)
     )
     started_at = time.time_ns() / 1_000_000
+    before = resources()
+    # WRAPPER_ENTER must be durable before the durable wrapper runs; its key
+    # needs the run and marker from the execution input. This assumes the
+    # service puts the execution operation on the initial page for this
+    # fixture's small histories. The SDK allows an empty initial page under
+    # payload limits; the fixture then refuses to run rather than let the SDK
+    # fetch pages before the request has a ledger.
+    payload = next(
+        (
+            operation.execution_details.input_payload
+            for operation in invocation.initial_execution_state.operations
+            if operation.execution_details and operation.execution_details.input_payload
+        ),
+        None,
+    )
+    if payload is None:
+        raise RuntimeError("LMI fixture input is not on the initial execution page")
+    trace = Trace(json.loads(payload), context, invocation.durable_execution_arn)
+    # A request without any ledger row can settle as rejected before dispatch,
+    # so a failed WRAPPER_ENTER fails the invocation before the durable wrapper
+    # runs. Only SDK input parsing precedes it.
+    trace.emit_required("WRAPPER_ENTER", time=started_at / 1000, resources=before)
+    trace.observe("wrapper_enter", atMs=started_at, resources=before)
+    trace.observe(
+        "runtime_deadline",
+        atMs=trace.deadline_observed_at_ms,
+        remainingTimeMs=trace.remaining_ms,
+        deadlineAtMs=trace.deadline * 1000,
+        source="runtime",
+    )
+
     source_client = (
         invocation.service_client
         if isinstance(invocation, DurableExecutionInvocationInputWithClient)
         else LambdaClient.initialize_client()
     )
-    client = ObservedClient(source_client)
-    before = resources()
-
-    def bind_trace(event_input: dict[str, Any]) -> Trace:
-        if client.trace is not None:
-            return client.trace
-        trace = Trace(event_input, context, invocation.durable_execution_arn)
-        trace.emit("WRAPPER_ENTER", time=started_at / 1000, resources=before)
-        trace.observe("wrapper_enter", atMs=started_at, resources=before)
-        trace.observe(
-            "runtime_deadline",
-            atMs=trace.deadline_observed_at_ms,
-            remainingTimeMs=trace.remaining_ms,
-            deadlineAtMs=trace.deadline * 1000,
-            source="runtime",
-        )
-        client.bind_trace(trace)
-        return trace
-
-    # The initial page often has the input. Bind it immediately so failed
-    # initialization still has a request ledger. Otherwise the SDK will
-    # provide the input after fetching pages and before running user code.
-    for operation in invocation.initial_execution_state.operations:
-        if operation.execution_details and operation.execution_details.input_payload:
-            bind_trace(json.loads(operation.execution_details.input_payload))
-            break
-
+    client = ObservedClient(source_client, trace)
     injected = DurableExecutionInvocationInputWithClient.from_durable_execution_invocation_input(
         invocation, client
     )
     decorated = durable_execution(
-        lambda e, c: workflow(e, c, bind_trace(e)),
-        plugins=[FixtureObserverFactory(bind_trace)],
+        lambda e, c: workflow(e, c, trace),
+        plugins=[FixtureObserverFactory(trace)],
     )
 
     def complete(*, result=None, error=None):
-        trace = client.trace
-        if trace is None:
-            return
         completed_at_ns = time.time_ns()
         if error is None:
             phase, kind, outcome = (

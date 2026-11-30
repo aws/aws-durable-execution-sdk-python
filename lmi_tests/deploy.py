@@ -186,9 +186,9 @@ def main():
                 raise CollectionError(
                     "Deployment manifest has no verified collection targets"
                 )
-            from lmi_tests.cloud import Cloud
+            from aws_durable_execution_conformance_tests.lmi.cloud import Cloud
 
-            Cloud(manifest).collect()
+            Cloud(manifest, artifacts_dir=ARTIFACTS).collect()
     except Exception as error:
         save(
             ARTIFACTS / f"{args.command}-error.json",

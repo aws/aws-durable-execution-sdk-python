@@ -9,7 +9,8 @@ import pytest
 
 from aws_durable_execution_conformance_tests.lmi.app import load_manifest
 from lmi_tests.shared import make_manifest, verify_checkout
-from lmi_tests.shared_contract import CONFORMANCE_REVISION, configuration_identity
+from lmi_tests.runtime import RUNTIME
+from lmi_tests.shared_contract import CONFORMANCE_REVISION
 
 
 def deployment():
@@ -35,6 +36,8 @@ def deployment():
         "wheels": {
             "aws_durable_execution_sdk_python-3.0.0.whl": "core-sha",
         },
+        # The shared deployment records the runtime and its fixture binding.
+        **RUNTIME.to_manifest(),
     }
 
 
@@ -75,12 +78,19 @@ def test_no_unidentified_artifact_can_be_planned(tmp_path):
         make_manifest(source, "standard", tmp_path)
 
 
-def test_configuration_identity_changes_with_the_tested_settings():
-    source = deployment()
-    original = configuration_identity(source, "c1")
-    assert original != configuration_identity(source, "c2")
-    source["codeSha256"] = "other-bundle"
-    assert original != configuration_identity(source, "c1")
+def test_planned_configuration_identity_covers_bundle_and_binding(tmp_path):
+    def identities(source, name):
+        plan = make_manifest(source, "standard", tmp_path / name)
+        return {p["profile_id"]: p["configuration_id"] for p in plan["profiles"]}
+
+    original = identities(deployment(), "original")
+    assert original["c1"] != original["c2"]
+    rebuilt = deployment()
+    rebuilt["codeSha256"] = "other-bundle"
+    assert identities(rebuilt, "rebuilt")["c1"] != original["c1"]
+    rebound = deployment()
+    rebound["fixtureBinding"]["failureErrorType"] = "TypeError"
+    assert identities(rebound, "rebound")["c1"] != original["c1"]
 
 
 def test_only_the_exact_clean_shared_revision_is_accepted(tmp_path):
@@ -105,8 +115,7 @@ def test_shared_run_writes_reports_without_an_external_lock(monkeypatch, tmp_pat
     from lmi_tests import shared
     from aws_durable_execution_conformance_tests.lmi import app
 
-    async def results(plan, adapter_name, *, audit_dir):
-        assert adapter_name == "lmi_tests.shared_adapter:create_adapter"
+    async def results(plan, *, audit_dir):
         assert "lease" not in plan["sdk"]
         return [
             {
@@ -125,7 +134,7 @@ def test_shared_run_writes_reports_without_an_external_lock(monkeypatch, tmp_pat
     from aws_durable_execution_conformance_tests.lmi import runner
 
     monkeypatch.setattr(runner, "client", client)
-    monkeypatch.setattr(app, "live_results", results)
+    monkeypatch.setattr(app, "collect_and_adjudicate", results)
     output = tmp_path / "run"
     assert shared.run(deployment(), output) == 0
     report = json.loads((output / "standard/report.json").read_text())

@@ -9,7 +9,6 @@ cloud conformance acceptance.
 from contextlib import nullcontext
 import json
 from threading import Lock
-from unittest.mock import Mock
 import time
 
 from aws_durable_execution_conformance_tests.lmi.coordinator import (
@@ -17,10 +16,13 @@ from aws_durable_execution_conformance_tests.lmi.coordinator import (
     Scenario,
     ScenarioContext,
 )
+from aws_durable_execution_conformance_tests.lmi.adapter import (
+    _binding_driver_factory,
+)
 from aws_durable_execution_sdk_python import durable_execution
 from aws_durable_execution_sdk_python_testing import DurableFunctionTestRunner
 from lmi_tests.fixture import workflow
-from lmi_tests.shared_scenarios import ScenarioDriver
+from lmi_tests.runtime import BINDING
 from lmi_tests.tests.unit.test_shared_observations import (
     install_distinct_local_request_ids,
 )
@@ -59,7 +61,6 @@ class LocalService:
         self.manifest = {"driverTimeout": 15}
         self.trace = LocalTrace()
         self.invocations = []
-        self.callback_records = []  # Older pinned driver also journals callbacks.
         self.result = None
         decorated = durable_execution(
             lambda event, context: workflow(event, context, self.trace)
@@ -135,22 +136,14 @@ def test_shared_callback_driver_resumes_the_original_public_sdk_execution(monkey
         ),
         profile,
     )
-    release_capacity = Mock()
-    reserve_capacity = Mock()
-    driver = ScenarioDriver(
-        context,
-        service,
-        release_capacity=release_capacity,
-        reserve_capacity=reserve_capacity,
-    )
+    # Build the driver with the built-in adapter's own binding factory.
+    driver = _binding_driver_factory(BINDING, "python")(context, service)
     with service.runner:
         driver.start()
         driver.place()
         driver.execute()
         assert len(service.invocations) == 1
         history = service.history(service.invocations[0])
-    release_capacity.assert_not_called()
-    reserve_capacity.assert_not_called()
     started = [event for event in history if event["EventType"] == "CallbackStarted"]
     succeeded = [
         event for event in history if event["EventType"] == "CallbackSucceeded"

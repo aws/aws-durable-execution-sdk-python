@@ -173,9 +173,7 @@ def test_cleanup_loads_requested_recovery_manifest_before_checking_run(
     manifest = tmp_path / "custom-manifest.json"
     manifest.write_text(json.dumps({"run": "previous"}))
     loader = Mock(return_value={"run": "current"})
-    monkeypatch.setattr(
-        shared_deployment, "load_cleanup_manifest", loader, raising=False
-    )
+    monkeypatch.setattr(shared_deployment, "load_cleanup_manifest", loader)
     monkeypatch.setattr(shared, "verify_install", Mock())
     cleanup = Mock(return_value=0)
     monkeypatch.setattr(shared, "cleanup", cleanup)
@@ -195,45 +193,11 @@ def test_cleanup_loads_requested_recovery_manifest_before_checking_run(
     )
 
 
-def test_pinned_cleanup_still_checks_manifest_run_and_uses_default_output(
-    monkeypatch, tmp_path
-):
-    from aws_durable_execution_conformance_tests.lmi import (
-        deployment as shared_deployment,
-    )
-    from aws_durable_execution_conformance_tests.lmi.errors import CollectionError
-    from lmi_tests import shared
-
-    monkeypatch.delattr(shared_deployment, "load_cleanup_manifest", raising=False)
-    monkeypatch.setattr(shared, "ARTIFACTS", tmp_path)
-    monkeypatch.setattr(shared, "verify_install", Mock())
-    cleanup = Mock(return_value=0)
-    monkeypatch.setattr(shared, "cleanup", cleanup)
-    monkeypatch.setenv("LMI_SHARED_RUN_ID", "current")
-    monkeypatch.setattr(sys, "argv", ["lmi_tests.shared", "cleanup"])
-    manifest = tmp_path / "manifest.json"
-    manifest.write_text(json.dumps({"run": "previous"}))
-    with pytest.raises(CollectionError, match="different CI run"):
-        shared.main()
-    cleanup.assert_not_called()
-    manifest.write_text(json.dumps({"run": "current"}))
-    with pytest.raises(SystemExit) as exit_status:
-        shared.main()
-    assert exit_status.value.code == 0
-    cleanup.assert_called_once_with({"run": "current"}, tmp_path / "shared")
-
-
 @pytest.mark.parametrize("pre_archive", [True, False], ids=["pre-archive", "active"])
 def test_cleanup_routes_receipt_to_its_run(monkeypatch, tmp_path, pre_archive):
-    from aws_durable_execution_conformance_tests.lmi import (
-        deployment as shared_deployment,
-    )
     from aws_durable_execution_conformance_tests.lmi import runner
     from aws_durable_execution_conformance_tests.lmi.artifacts import case_key
     from lmi_tests import shared
-
-    if not hasattr(shared_deployment, "load_cleanup_manifest"):
-        pytest.skip("Published runner predates recovery-manifest lookup")
 
     manifest = tmp_path / "manifest.json"
     deployment = {
@@ -244,13 +208,14 @@ def test_cleanup_routes_receipt_to_its_run(monkeypatch, tmp_path, pre_archive):
         "region": "us-west-2",
         "deploymentArtifactDirectory": str(tmp_path),
     }
+    # The run stage always creates the case output that cleanup reads.
     output = tmp_path / "custom"
+    output.mkdir()
     if pre_archive:
         manifest.write_text(json.dumps({"run": "previous"}))
         (tmp_path / "deployment-update.json").write_text(
             json.dumps({**deployment, "recoveryManifest": deployment})
         )
-        output.mkdir()
         (output / "cleanup.json").write_text(json.dumps({"runId": "previous"}))
         receipt = tmp_path / "cleanup" / case_key("current") / "cleanup.json"
     else:
@@ -286,50 +251,6 @@ def test_cleanup_routes_receipt_to_its_run(monkeypatch, tmp_path, pre_archive):
     assert not (tmp_path / "shared").exists()
 
 
-def test_legacy_pin_cannot_reconcile_an_existing_journal(monkeypatch, tmp_path):
-    from aws_durable_execution_conformance_tests.lmi import (
-        deployment as shared_deployment,
-    )
-    from aws_durable_execution_conformance_tests.lmi.errors import CollectionError
-    from lmi_tests import shared
-
-    monkeypatch.delattr(shared_deployment, "load_cleanup_manifest", raising=False)
-    (tmp_path / "deployment-update.json").write_text(json.dumps({"run": "current"}))
-    with pytest.raises(CollectionError, match="recover its journal"):
-        shared.cleanup_inputs(tmp_path / "manifest.json", None, "current")
-
-
-def test_pinned_run_and_cleanup_share_manifest_relative_default(monkeypatch, tmp_path):
-    from aws_durable_execution_conformance_tests.lmi import (
-        deployment as shared_deployment,
-    )
-    from lmi_tests import shared
-
-    monkeypatch.delattr(shared_deployment, "load_cleanup_manifest", raising=False)
-    monkeypatch.setattr(shared, "verify_install", Mock())
-    downloaded = tmp_path / "downloaded"
-    downloaded.mkdir()
-    manifest = downloaded / "manifest.json"
-    manifest.write_text(json.dumps({"run": "current"}))
-    link = tmp_path / "manifest.json"
-    link.symlink_to(manifest)
-    expected_output = downloaded / "shared"
-    run = Mock(return_value=0)
-    cleanup = Mock(return_value=0)
-    monkeypatch.setattr(shared, "run", run)
-    monkeypatch.setattr(shared, "cleanup", cleanup)
-    monkeypatch.setenv("LMI_SHARED_RUN_ID", "current")
-    for command in ("run", "cleanup"):
-        monkeypatch.setattr(
-            sys, "argv", ["lmi_tests.shared", command, "--manifest", str(link)]
-        )
-        with pytest.raises(SystemExit) as exit_status:
-            shared.main()
-        assert exit_status.value.code == 0
-    run.assert_called_once_with({"run": "current"}, expected_output)
-    cleanup.assert_called_once_with({"run": "current"}, expected_output)
-
-
 def test_recovery_prefers_journal_beside_symlink_to_previous_manifest(
     monkeypatch, tmp_path
 ):
@@ -347,9 +268,7 @@ def test_recovery_prefers_journal_beside_symlink_to_previous_manifest(
     (tmp_path / "deployment-update.json").write_text(json.dumps({"run": "current"}))
     current = {"run": "current", "deploymentArtifactDirectory": str(tmp_path)}
     loader = Mock(return_value=current)
-    monkeypatch.setattr(
-        shared_deployment, "load_cleanup_manifest", loader, raising=False
-    )
+    monkeypatch.setattr(shared_deployment, "load_cleanup_manifest", loader)
     assert shared.cleanup_inputs(link, None, "current") == (current, None)
     loader.assert_called_once_with(tmp_path, "current", active_manifest=manifest)
 
@@ -400,9 +319,7 @@ def test_manual_cleanup_relies_on_local_downloaded_artifact_paths(
         )
     )
     loader = Mock()
-    monkeypatch.setattr(
-        shared_deployment, "load_cleanup_manifest", loader, raising=False
-    )
+    monkeypatch.setattr(shared_deployment, "load_cleanup_manifest", loader)
     monkeypatch.setattr(shared, "verify_install", Mock())
     cleanup = Mock(return_value=0)
     monkeypatch.setattr(shared, "cleanup", cleanup)
@@ -424,113 +341,6 @@ def test_manual_cleanup_relies_on_local_downloaded_artifact_paths(
         {"run": "current", "deploymentArtifactDirectory": str(tmp_path)},
         tmp_path / "custom" if absolute else None,
     )
-
-
-@pytest.mark.parametrize("modern", [False, True])
-def test_summary_keeps_expected_run_when_using_either_runner(
-    monkeypatch, tmp_path, modern
-):
-    from lmi_tests import summary
-
-    def current(directory, *, expected_run=None):
-        return f"{directory.name}:{expected_run}"
-
-    old = Mock(return_value="legacy acceptance")
-
-    def legacy(directory):
-        return old(directory)
-
-    monkeypatch.setattr(summary, "summarize", current if modern else legacy)
-    manifest = tmp_path / "manifest.json"
-    manifest.write_text(json.dumps({"run": "older"}))
-    if modern:
-        assert summary.render(tmp_path, "current") == f"{tmp_path.name}:current"
-    else:
-        assert "acceptance is unavailable" in summary.render(tmp_path, "current")
-        old.assert_not_called()
-        manifest.write_text(json.dumps({"run": "current"}))
-        assert summary.render(tmp_path, "current") == "legacy acceptance"
-        old.assert_called_once_with(tmp_path)
-
-
-def test_pinned_summary_reports_build_failure_without_manifest(monkeypatch, tmp_path):
-    from lmi_tests import summary
-
-    from aws_durable_execution_conformance_tests.lmi.summary import summarize
-
-    def legacy(directory):
-        return summarize(directory)
-
-    monkeypatch.setattr(summary, "summarize", legacy)
-    (tmp_path / "build-error.json").write_text(json.dumps({"type": "BuildError"}))
-    assert "build-error: BuildError" in summary.render(tmp_path, "current")
-
-
-def test_healthy_peer_and_recovery_require_success():
-    from lmi_tests.shared_evidence import expected_outcome
-
-    assert expected_outcome(
-        {"payload": {"scenario": "barrier"}, "marker": "worker"}, "peer-recovery"
-    ) == {
-        "status": "SUCCEEDED",
-        "result": "worker",
-    }
-
-
-def test_replay_policy_counts_logical_items_and_keeps_first_allowance():
-    from lmi_tests.shared_evidence import replay_effects
-
-    bodies = [
-        {"operation": "item", "operationId": "bool", "value": True},
-        {"operation": "item", "operationId": "first", "value": 1},
-        {"operation": "item", "operationId": "first", "value": 1},
-        {"operation": "item", "operationId": "extra", "value": 1},
-        {"operation": "item", "operationId": "invalid", "value": 4},
-        {"operation": "item", "operationId": "second", "value": 2},
-    ]
-    counts, missing = replay_effects(bodies)
-    assert counts == {"first": 1, "extra": 0, "invalid": 0, "bool": 0, "second": 1}
-    assert set(missing) == {"item:3", "success", "failure", "retry", "left", "right"}
-
-
-@pytest.mark.parametrize("capability", ["pinned", "per-name", "policy"])
-def test_python_evidence_binding_passes_only_supported_policy_options(
-    monkeypatch, capability
-):
-    from lmi_tests import shared_evidence
-
-    evidence = {"collectionErrors": ["preserved example"]}
-    observations = Mock(return_value=evidence)
-
-    def pinned(*args, **kwargs):
-        return observations()
-
-    def per_name(*args, expected_replay_effects, **kwargs):
-        return observations(expected_replay_effects)
-
-    def policy(*args, expected_replay_effects, replay_effect_policy, **kwargs):
-        return observations(expected_replay_effects, replay_effect_policy)
-
-    monkeypatch.setattr(
-        shared_evidence,
-        "shared_build_evidence",
-        {
-            "pinned": pinned,
-            "per-name": per_name,
-            "policy": policy,
-        }[capability],
-    )
-    cloud = Mock()
-    assert shared_evidence.build_evidence(Mock(), cloud) is evidence
-    if capability == "pinned":
-        observations.assert_called_once_with()
-    elif capability == "per-name":
-        observations.assert_called_once_with(shared_evidence._EXPECTED_REPLAY_EFFECTS)
-    else:
-        observations.assert_called_once_with(
-            shared_evidence._EXPECTED_REPLAY_EFFECTS, shared_evidence.replay_effects
-        )
-    cloud._save.assert_not_called()
 
 
 @pytest.mark.parametrize("local_source", [True, False])
@@ -646,3 +456,52 @@ def test_python_cleanup_stops_execution_from_relocated_case_journal(
         json.loads((tmp_path / "shared/cleanup.json").read_text())["status"]
         == "CLEANUP_REQUESTED"
     )
+
+
+def test_run_defaults_beside_the_resolved_manifest(monkeypatch, tmp_path):
+    from lmi_tests import shared
+
+    monkeypatch.setattr(shared, "verify_install", Mock())
+    downloaded = tmp_path / "downloaded"
+    downloaded.mkdir()
+    manifest = downloaded / "manifest.json"
+    manifest.write_text(json.dumps({"run": "current"}))
+    link = tmp_path / "manifest.json"
+    link.symlink_to(manifest)
+    run = Mock(return_value=0)
+    monkeypatch.setattr(shared, "run", run)
+    monkeypatch.setenv("LMI_SHARED_RUN_ID", "current")
+    monkeypatch.setattr(
+        sys, "argv", ["lmi_tests.shared", "run", "--manifest", str(link)]
+    )
+    with pytest.raises(SystemExit) as exit_status:
+        shared.main()
+    assert exit_status.value.code == 0
+    run.assert_called_once_with({"run": "current"}, downloaded / "shared")
+
+
+def test_summary_passes_the_expected_run(monkeypatch, tmp_path):
+    from lmi_tests import summary
+
+    summarize = Mock(return_value="report")
+    monkeypatch.setattr(summary, "summarize", summarize)
+    assert summary.render(tmp_path, "current") == "report"
+    summarize.assert_called_once_with(tmp_path, expected_run="current")
+
+
+def test_run_rejects_a_manifest_from_another_ci_run(monkeypatch, tmp_path):
+    from aws_durable_execution_conformance_tests.lmi.errors import CollectionError
+    from lmi_tests import shared
+
+    monkeypatch.setattr(shared, "verify_install", Mock())
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps({"run": "previous"}))
+    run = Mock(return_value=0)
+    monkeypatch.setattr(shared, "run", run)
+    monkeypatch.setenv("LMI_SHARED_RUN_ID", "current")
+    monkeypatch.setattr(
+        sys, "argv", ["lmi_tests.shared", "run", "--manifest", str(manifest)]
+    )
+    with pytest.raises(CollectionError, match="different CI run"):
+        shared.main()
+    run.assert_not_called()

@@ -1,10 +1,12 @@
 # Python LMI lifecycle conformance
 
-This PR adapts the Python SDK to the seven shared lifecycle requirements in
-[conformance #186](https://github.com/aws/aws-durable-execution-conformance-tests/pull/186).
+This suite adapts the Python SDK to the seven shared lifecycle requirements in
+the [conformance repository](https://github.com/aws/aws-durable-execution-conformance-tests).
 The exact dependency is pinned in `shared_contract.py` and the workflow. Each
-shared requirement declares one scalar `scenario`; the Python adapter reads the
-shared matrix directly rather than maintaining a second requirement catalog.
+shared requirement declares one scalar `scenario`; the shared driver reads the
+shared matrix directly rather than a second Python requirement catalog.
+`binding.json` is the data-only `FixtureBinding` that maps each catalog scenario
+and role onto a Python fixture entry point.
 
 | Requirement | Scenario | Target | Invocation roles |
 | --- | --- | --- | --- |
@@ -18,8 +20,8 @@ shared matrix directly rather than maintaining a second requirement catalog.
 
 The shared package owns assertions, AWS transport, persistent deployment, scenario
 choreography, source normalization, strict reports, scheduling and retirement.
-This repository owns the real Python SDK handlers, observation hooks, ZIP build
-and thin runtime bindings. The workflow definition also lives in the shared
+This repository owns the real Python SDK handlers, observation hooks, ZIP build,
+the fixture binding and the runtime definition. The workflow definition also lives in the shared
 repository; `.github/workflows/lmi-e2e-tests.yml` calls its pinned
 `lmi-lifecycle.yml`, using `.github/scripts/lmi-ci.sh` for Python stage commands.
 OTel/exporter tests and the previous Python-specific matrix are deferred.
@@ -32,7 +34,7 @@ and check out the exact `CONFORMANCE_REVISION` from `shared_contract.py`:
 
 ```bash
 git clone https://github.com/aws/aws-durable-execution-conformance-tests.git .conformance
-git -C .conformance checkout --detach 41878367192be996cb3414939e15270febedb210
+git -C .conformance checkout --detach db296f5bc6b8b7d5b05071b3a34f453897fdb96d
 hatch run lmi:shared-setup
 hatch run lmi:lint
 hatch run lmi:shared-tests
@@ -46,7 +48,9 @@ its dependencies plus fixture/observation modules. It does not include the OTel
 SDK, an OTel plugin, local catalogs, validators or the shared runner itself.
 
 Python unit tests cover pinned workflow delegation, the Python artifact/manifest
-binding, fixture observations and bootstrap. Shared driver regression tests now
+identity, the fixture binding, fixture observations and bootstrap. The local e2e
+tests drive internal shared APIs (the scenario driver, evidence builder and
+validator) at the pinned revision, so a repin can require updating them. Shared driver regression tests now
 live in the conformance repository and cover case ownership, cancellation, source
 normalization, driver ordering and cleanup.
 
@@ -69,8 +73,8 @@ in every manifest and checked before invoking either target.
 Run cloud tests through the workflow's `workflow_dispatch` action or a trusted
 same-repository PR. Its fixed `lmi-e2e-shared-capacity-provider` concurrency group
 serializes cloud jobs across PRs and refs from deployment through final cleanup,
-with `cancel-in-progress: false`. GitHub Actions is the only cross-run concurrency
-control. Direct CLI calls do not acquire a lock and are not serialized with CI.
+with `cancel-in-progress: false`. Direct CLI runs are not serialized with CI, but
+the shared retirement fences described below still reject a fenced target.
 
 `shared plan` writes the seven-case manifest without invoking functions. `shared
 run` writes under `lmi_tests/artifacts/shared/standard/`: the manifest, coverage,
@@ -78,13 +82,18 @@ JSON/JUnit reports, launch journal and retained case evidence. Each invocation
 uses a case-owned control/evidence prefix derived from `runId` and `caseId`.
 The case hash uses only `caseId` within the run prefix. Plans, payloads and evidence
 have no additional cohort identifier. Generate new run artifacts with this pinned
-revision; inspect or clean up older artifacts with their original adapter revision. A service resume is journaled under
+revision; inspect or clean up older artifacts with their original conformance revision. A service resume is journaled under
 the same durable execution; it is not another driver Invoke.
 
 Trusted same-repository pull requests and manual workflow runs exercise the cloud
 suite. Fork and Dependabot pull requests run only the unprivileged local harness.
-There is no S3 lease, fence token or persistent quarantine record. Existing S3
-ownership objects are not read and cannot block a later workflow run.
+The shared driver also holds a persistent S3 retirement fence on each target
+while it deploys and while it runs that target's cases. A retirement it cannot
+prove leaves the fence in place, and later deployments and runs reject the fenced
+target until it is reconciled. The test role therefore needs `s3:GetObject`,
+`s3:PutObject` and `s3:DeleteObject` on the deployment bucket's `quarantine/*`
+prefix and `s3:ListBucket` on the bucket. The shared repository's `REUSE.md`
+describes the fence objects and their manual recovery.
 
 ## Actual observations and failure handling
 
@@ -94,7 +103,7 @@ lifetimes. The service-client wrapper forwards every SDK request and response;
 it never supplies synthetic checkpoints or changes SDK cancellation flags.
 The instrumentation observer is a measurement tool, not a plugin conformance test.
 
-For normal return/failure, the adapter records the actual durable wrapper boundary
+For normal return/failure, the fixture records the actual durable wrapper boundary
 and probes the original context after that boundary. The operation probe uses
 `DurableContext.step`; the checkpoint probe calls the SDK's
 `context.state.create_checkpoint(is_sync=False)` admission path without issuing a
@@ -122,8 +131,18 @@ invocation must find it in the same process; it observes the old callback using
 the original request identity. Failure to reuse that process is a placement or
 collection failure, not permission to select a replacement victim.
 
-`shared_evidence.py` supplies Python error expectations and process identity to
-the shared source-evidence normalizer.
+The wrapper durably publishes `WRAPPER_ENTER` before the durable wrapper runs
+(only SDK input parsing precedes it), because the shared driver can settle a
+request without any ledger row as one the service rejected before dispatch. If
+that write fails, or the execution input is not on the initial page, the
+invocation fails without running the SDK. Its evidence is
+then incomplete, and its target stays fenced until it is reconciled. That the
+service puts the input on the initial page for this fixture's small histories is
+unverified: the SDK allows an empty initial page under payload limits.
+
+`binding.json` names the failure error type, the process identity field, the
+callback suspension and payload encoding, and the expected replay effects. The
+shared source-evidence normalizer derives Python's expected outcomes from it.
 Service payload wrappers are decoded consistently with checkpoint snapshots;
 truncated results are rejected. Replay compares a real resume's initial
 checkpoints to the final service history and counts actual user-function entries.
@@ -140,11 +159,9 @@ five cumulative seconds, after the in-flight write and its read-back finish.
 Successful first-attempt uploads do not use that budget. Slow successful
 uploads can still consume the 60-second native invocation window. Exhausting
 the retry budget leaves collection incomplete without replacing the SDK result.
-Late writes after a seal still run so they can invalidate it. The published
-workflow pin does not enforce terminal seals. Seal enforcement is tested
-against the paired runner. The published pin also uses its original per-operation
-replay counts. Logical map inputs and late-only replay effects require the
-paired runner's policy support.
+Late writes after a seal still run so they can invalidate it. The pinned
+revision enforces terminal seals and counts replay effects per logical map input,
+as the binding's `replayEffects` declare.
 
 The shared behavior schema asks for one scenario-owned `task_exit`. Other user
 and probe tasks remain in the same evidence as `observed_task_start/exit`, with
@@ -155,16 +172,14 @@ from injected victim `faultsCreated`; releasing a healthy peer is not victim
 fault recovery.
 
 Run `hatch run lmi:shared-cleanup` for manual cleanup of the case manifests.
-With the published pin, pass the same `--output` to run and cleanup when
-using a custom case output directory.
-When recovering an interrupted deployment with a journal-aware conformance
-revision, set `LMI_SHARED_RUN_ID` to the run ID recorded in
+Cleanup finds a custom case output directory through the `case-output.json`
+pointer that `shared run` writes. When recovering an interrupted deployment, set
+`LMI_SHARED_RUN_ID` to the run ID recorded in
 `lmi_tests/artifacts/deployment-update.json`. Keep the journal in its original
 artifact directory until reconciliation completes.
 Cleanup releases only the current run's controls and requests stops only for its
 identified executions. It validates run, case and function identity before those
 requests. It records `NO_CASES`, `CLEANUP_REQUESTED` or `FAILED` in `cleanup.json`;
 completed cleanup requests do not claim that every task retired. Assertion and
-retirement failures remain in the shared reports. The shared runner can prevent
-reuse of an unretired target within the current run, but that state is not stored
-as a lock for future workflow runs.
+retirement failures remain in the shared reports. An unretired target keeps its
+retirement fence, which blocks later runs until it is reconciled.

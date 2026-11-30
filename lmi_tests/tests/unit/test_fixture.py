@@ -256,7 +256,7 @@ def test_replay_rejects_wrong_delivery_of_stored_failure(step_result, diagnostic
         fixture.run_workflow({"marker": "marker", "scenario": "replay"}, context, trace)
 
 
-def test_fixture_preserves_sdk_pagination_and_early_poll_observations(monkeypatch):
+def test_fixture_preserves_sdk_pagination_after_wrapper_enter(monkeypatch):
     ledger = install_ledger(monkeypatch)
     event = invocation()
     root = event.initial_execution_state.operations[0]
@@ -268,11 +268,11 @@ def test_fixture_preserves_sdk_pagination_and_early_poll_observations(monkeypatc
         ),
     )
     client = event.service_client
-    client.get_execution_state = Mock(return_value=StateOutput(operations=[root]))
+    client.get_execution_state = Mock(return_value=StateOutput(operations=[]))
     event = replace(
         event,
         initial_execution_state=replace(
-            event.initial_execution_state, operations=[], next_marker="page-two"
+            event.initial_execution_state, operations=[root], next_marker="page-two"
         ),
     )
     result = fixture.handler(event, lambda_context(30_000))
@@ -283,14 +283,70 @@ def test_fixture_preserves_sdk_pagination_and_early_poll_observations(monkeypatc
         checkpoint_token=event.checkpoint_token,
         next_marker="page-two",
     )
-    records = [row["observation"] for row in ledger.observations()]
+    records = ledger.records()
+    assert records[0]["phase"] == "WRAPPER_ENTER"
     polls = [
-        record for record in records if record["kind"] in {"poll_call", "poll_exit"}
+        row["observation"]
+        for row in ledger.observations()
+        if row["observation"]["kind"] in {"poll_call", "poll_exit"}
     ]
-    assert [record["kind"] for record in polls] == ["poll_call", "poll_exit"]
+    assert [poll["kind"] for poll in polls] == ["poll_call", "poll_exit"]
     assert polls[0]["callId"] == polls[1]["callId"]
-    assert polls[0]["atMs"] <= polls[1]["atMs"]
-    assert ledger.records()[-1]["phase"] == "SEALED"
+    assert records[-1]["phase"] == "SEALED"
+
+
+def test_fixture_refuses_to_run_the_sdk_before_wrapper_enter(monkeypatch):
+    """Without the input on the initial page, no ledger key exists yet."""
+    ledger = install_ledger(monkeypatch)
+    event = invocation()
+    client = event.service_client
+    client.get_execution_state = Mock()
+    event = replace(
+        event,
+        initial_execution_state=replace(
+            event.initial_execution_state, operations=[], next_marker="page-two"
+        ),
+    )
+    sdk = Mock()
+    monkeypatch.setattr(fixture, "durable_execution", Mock(return_value=sdk))
+    with pytest.raises(RuntimeError, match="not on the initial execution page"):
+        fixture.handler(event, lambda_context(30_000))
+    sdk.assert_not_called()
+    client.get_execution_state.assert_not_called()
+    assert not ledger.records()
+
+
+def test_failed_wrapper_enter_publication_fails_before_the_sdk_runs(monkeypatch):
+    ledger = install_ledger(monkeypatch)
+    event = invocation()
+    root = event.initial_execution_state.operations[0]
+    assert root.execution_details is not None
+    root = replace(
+        root,
+        execution_details=replace(
+            root.execution_details, input_payload=json.dumps(shared_payload())
+        ),
+    )
+    event = replace(
+        event,
+        initial_execution_state=replace(
+            event.initial_execution_state, operations=[root]
+        ),
+    )
+    sdk = Mock()
+    monkeypatch.setattr(fixture, "durable_execution", Mock(return_value=sdk))
+    unavailable = OSError("unavailable evidence sink")
+
+    def write(**kwargs):
+        raise unavailable
+
+    monkeypatch.setattr(ledger, "put_object", write)
+    monkeypatch.setattr(ledger, "get_object", write)
+    with pytest.raises(OSError) as error:
+        fixture.handler(event, lambda_context(30_000))
+    assert error.value is unavailable
+    sdk.assert_not_called()
+    assert not ledger.records()
 
 
 @pytest.mark.parametrize("raises", [False, True])
@@ -346,10 +402,7 @@ def test_wrapper_publication_does_not_replace_sdk_result_or_error(
     )
 
 
-@pytest.mark.parametrize("known_payload", [False, True])
-def test_fixture_keeps_sdk_classification_of_failed_initial_fetch(
-    monkeypatch, known_payload
-):
+def test_fixture_keeps_sdk_classification_of_failed_initial_fetch(monkeypatch):
     ledger = install_ledger(monkeypatch)
     event = invocation()
     root = event.initial_execution_state.operations[0]
@@ -370,7 +423,7 @@ def test_fixture_keeps_sdk_classification_of_failed_initial_fetch(
         event,
         initial_execution_state=replace(
             event.initial_execution_state,
-            operations=[root] if known_payload else [],
+            operations=[root],
             next_marker="page-two",
         ),
     )
@@ -380,12 +433,9 @@ def test_fixture_keeps_sdk_classification_of_failed_initial_fetch(
     client.get_execution_state.assert_called_once()
     kinds = [row["observation"]["kind"] for row in ledger.observations()]
     assert "admission_probe" not in kinds
-    if known_payload:
-        assert {"poll_call", "poll_exit", "wrapper_return", "observation_error"} <= set(
-            kinds
-        )
-    else:
-        assert not ledger.records()
+    assert {"poll_call", "poll_exit", "wrapper_return", "observation_error"} <= set(
+        kinds
+    )
 
 
 def test_admission_worker_start_failure_does_not_replace_sdk_return(monkeypatch):
