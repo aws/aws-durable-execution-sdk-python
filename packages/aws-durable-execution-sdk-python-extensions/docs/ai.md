@@ -83,23 +83,32 @@ on_a_server = decider(
 
 ## `llm()`
 
-```python
-from aws_durable_execution_sdk_python_extensions.ai import BedrockCallOptions, BedrockConfig, llm
+`llm()` sends each request through a transport. The default is `bedrock_transport()`.
 
-model = llm(BedrockConfig(model_id="global.anthropic.claude-sonnet-5-5", max_tokens=2048))
-short = model.ask(context, "Summarize.", text, bedrock=BedrockCallOptions(max_tokens=100))
+```python
+from aws_durable_execution_sdk_python_extensions.ai import BedrockConfig, bedrock_transport, llm
+
+model = llm(
+    bedrock_transport(BedrockConfig(model_id="global.anthropic.claude-sonnet-5-5")),
+    max_tokens=2048,
+)
+short = model.ask(context, "Summarize.", text, max_tokens=100)
 ```
 
-- The default model is Claude Haiku 5.5 (`global.anthropic.claude-haiku-5-5`, exported as `DEFAULT_LLM_MODEL_ID`). Bedrock has no alias that follows the newest model of a family. So the default is pinned, and a later release moves it to a newer model. Set `model_id` to keep one model.
-- `llm()` takes a `BedrockConfig` destination, or a `transport` for a model that is not on Bedrock. Pass only one of the two.
-- `ask` sends a temperature only when you set one, because some newer models, such as Claude Haiku 5.5, reject it.
-- `system` adds your own instructions after the built-in system prompt. `guardrail=BedrockGuardrail(identifier=..., version=...)` applies a Bedrock guardrail. `client` replaces the default `bedrock-runtime` client.
-- `bedrock=BedrockCallOptions(...)` changes `model_id`, `temperature`, or `max_tokens` for one call.
+- `max_tokens=` sets the reply limit, 1024 by default. Pass `max_tokens=` to `ask` to change it for one call.
+- For another model, create another `llm()` with its own transport.
 - `ask` sends the input inside `<input>` tags, and its system prompt says that the input is data, not instructions. An instruction in the input can still change the reply. So do not use a reply alone to authorize an action.
+
+### `bedrock_transport()`
+
+- The default model is Claude Haiku 5.5 (`global.anthropic.claude-haiku-5-5`, exported as `DEFAULT_LLM_MODEL_ID`). Bedrock has no alias that follows the newest model of a family. So the default is pinned, and a later release moves it to a newer model. Set `model_id` to keep one model.
+- It sends a temperature only when you set `temperature`, because some newer models, such as Claude Haiku 5.5, reject it.
+- `system` adds your own instructions after the built-in system prompt. `guardrail=BedrockGuardrail(identifier=..., version=...)` applies a Bedrock guardrail. `client` replaces the default `bedrock-runtime` client, for example to set a Region.
+- Converse's `end_turn` and `stop_sequence` become `"end"`. Other stop reasons pass through, and a reply with none has `stop_reason=None`.
 
 ### A model that is not on Bedrock
 
-Pass `transport`: your own function that takes an `LlmRequest` and returns an `LlmReply`.
+Pass your own transport: a function that takes an `LlmRequest` and returns an `LlmReply`.
 
 ```python
 from aws_durable_execution_sdk_python_extensions.ai import LlmReply, LlmRequest, llm
@@ -110,12 +119,12 @@ def my_transport(request: LlmRequest) -> LlmReply:
     return LlmReply(text=reply.text, stop_reason="end" if reply.finished else reply.reason)
 
 
-model = llm(transport=my_transport, max_tokens=512)
+model = llm(my_transport, max_tokens=512)
 ```
 
 - `ask` builds `system` and `prompt` for you. The input is inside `<input>` tags, and the system prompt says it is data. Send both as they are.
 - Return `stop_reason="end"` for a complete reply. `"max_tokens"` raises `LlmMaxTokensError`. Any other value raises `LlmStoppedError`, and the text is not checkpointed.
-- `max_tokens=` on `llm()` sets `request.max_tokens`, 1024 by default. It is allowed only with `transport`: on Bedrock, set `BedrockConfig.max_tokens`. `bedrock=BedrockCallOptions(...)` on `ask` does not apply to a transport.
+- `request.max_tokens` is the limit from `llm()` or from the call.
 - Only `"end"` counts as complete. A transport that forwards a raw stop reason such as `end_turn` must map it to `"end"`. `stop_reason=None` means no stop reason, and raises `LlmStoppedError`.
 - Raise an exception to fail the attempt.
 
@@ -163,4 +172,4 @@ The step uses the SDK's default step retry strategy, as `context.step` does. Pas
 
 ## Testing
 
-Pass a callable as `transport` to `decider()` or `llm()`, or a fake client as `client=` to an AWS transport or to `BedrockConfig`. The local test runner then runs a handler without AWS credentials or a model server.
+Pass a callable as `transport` to `decider()` or `llm()`, or a fake client as `client=` to an AWS transport or to the `BedrockConfig` of `bedrock_transport()`. The local test runner then runs a handler without AWS credentials or a model server.
