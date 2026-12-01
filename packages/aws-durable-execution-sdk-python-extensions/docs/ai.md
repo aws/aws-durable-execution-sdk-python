@@ -158,7 +158,7 @@ Every error class extends `AiError`, which extends the SDK's `DurableOperationEr
 | `DeciderError` | The decision model cannot be reached, or answers with an error. `status` is the HTTP status, or `None` when it did not answer. |
 | `DeciderInvalidResponseError` | The decision model's reply is not JSON, has no answers, has the wrong type, has a number that is not finite, has a probability outside 0 to 1 or a score outside the scale (by more than 0.01), or names a choice that is not one of the options |
 | `LlmMaxTokensError` | The `ask` reply stops at `max_tokens`. A retry with the same limit stops at the same place. |
-| `LlmStoppedError` | The `ask` reply stops for another reason, such as a guardrail that intervened, or has no `stopReason`. `stop_reason` says why, or is `None` when the reply had none. |
+| `LlmStoppedError` | The `ask` reply stops for another reason, such as a guardrail that intervened, or has no stop reason (`stop_reason=None`). `stop_reason` says why, or is `None` when the reply had none. |
 
 The step uses the SDK's default step retry strategy, as `context.step` does. Pass `retry_strategy=` to `decider()` or `llm()` to replace it. A custom strategy can read `DeciderError.status` and `LlmStoppedError.stop_reason`. For example, it can stop on status 422, `LlmMaxTokensError`, and `DeciderInvalidResponseError`, because they repeat.
 
@@ -166,7 +166,8 @@ The step uses the SDK's default step retry strategy, as `context.step` does. Pas
 
 | Call | The function's role needs |
 |---|---|
-| `ask` | `bedrock:InvokeModel` on the model, and on the inference profile when the model ID names one. A guardrail also needs `bedrock:ApplyGuardrail`. |
+| `ask` with `bedrock_transport()` (the default) | `bedrock:InvokeModel` on the model, and on the inference profile when the model ID names one. A guardrail also needs `bedrock:ApplyGuardrail`. |
+| `ask` with your own transport | No AWS permission, beyond what your transport calls |
 | `decider()` with an AWS transport | The permission in the [Where the model runs](#where-the-model-runs) table |
 | `decider()` with `endpoint` or your own transport | No AWS permission |
 
