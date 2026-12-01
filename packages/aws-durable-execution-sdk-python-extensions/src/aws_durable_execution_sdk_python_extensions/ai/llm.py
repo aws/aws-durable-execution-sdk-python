@@ -89,7 +89,8 @@ class LlmReply:
     :class:`LlmMaxTokensError`. Any other value, such as
     ``"content_filtered"``, raises :class:`LlmStoppedError`, and ``text`` is
     not returned. ``None`` means the reply has no stop reason, and raises
-    :class:`LlmStoppedError` too."""
+    :class:`LlmStoppedError` too. Map your host's token-limit reason, such as
+    ``"length"``, to ``"max_tokens"``."""
 
 
 LlmTransport = Callable[[LlmRequest], LlmReply]
