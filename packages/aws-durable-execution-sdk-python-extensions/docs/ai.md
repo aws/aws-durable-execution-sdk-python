@@ -114,9 +114,13 @@ Pass your own transport: a function that takes an `LlmRequest` and returns an `L
 from aws_durable_execution_sdk_python_extensions.ai import LlmReply, LlmRequest, llm
 
 
+# Your host's stop reasons, mapped to the ones that ask checks.
+STOP = {"stop": "end", "length": "max_tokens"}
+
+
 def my_transport(request: LlmRequest) -> LlmReply:
     reply = call_my_model(request.system, request.prompt, request.max_tokens)
-    return LlmReply(text=reply.text, stop_reason="end" if reply.finished else reply.reason)
+    return LlmReply(text=reply.text, stop_reason=STOP.get(reply.finish_reason, reply.finish_reason))
 
 
 model = llm(my_transport, max_tokens=512)
