@@ -35,6 +35,7 @@ from aws_durable_execution_sdk_python.config import (
     ChildConfig,
     CompletionConfig,
     CompletionDecision,
+    CompletionItemStatus,
     CompletionOutcome,
     CompletionStatus,
     complete_batch,
@@ -5495,7 +5496,7 @@ def test_instrumented_executor_isolates_bindings_on_a_reused_worker() -> None:
     assert binding.get() == "empty"
 
 
-def test_resumed_batch_settles_recorded_terminal_items_before_completing():
+def test_resumed_batch_settles_recorded_terminal_items_before_completing() -> None:
     """Recorded terminal items settle before the batch decides completion.
 
     Items 0 and 1 are recorded SUCCEEDED, item 2 FAILED and item 3 STARTED. The
@@ -5504,25 +5505,43 @@ def test_resumed_batch_settles_recorded_terminal_items_before_completing():
     met min_successful. The result must still carry the recorded failure, and
     item 3 (not a terminal outcome) must not be started.
     """
-    recorded = {
+    recorded: dict[str, OperationStatus] = {
         "op_0": OperationStatus.SUCCEEDED,
         "op_1": OperationStatus.SUCCEEDED,
         "op_2": OperationStatus.FAILED,
         "op_3": OperationStatus.STARTED,
     }
     started: list[int] = []
+    # Item 2 fails only after the coordinator has applied both recorded
+    # successes, the point where the batch would complete without the fix.
+    both_successes_applied: threading.Event = threading.Event()
+    original_evaluate = CompletionPolicy.evaluate
 
-    class RecordedExecutor(ConcurrentExecutor):
-        def _execute_item_in_child_context(self, executor_context, executable):
+    def evaluate_and_signal(
+        self: CompletionPolicy,
+        succeeded: int,
+        failed: int,
+        items: tuple[CompletionItemStatus, ...] = (),
+    ) -> CompletionDecision | None:
+        if succeeded >= 2:
+            both_successes_applied.set()
+        return original_evaluate(self, succeeded, failed, items)
+
+    class RecordedExecutor(ConcurrentExecutor[Callable[[], str], str]):
+        def _execute_item_in_child_context(
+            self,
+            executor_context: DurableContext,
+            executable: Executable[Callable[[], str]],
+        ) -> str:
             started.append(executable.index)
             if executable.index == 2:
-                time.sleep(0.2)  # replays its recorded failure after items 0, 1
+                both_successes_applied.wait(timeout=5.0)
                 msg = "recorded failure"
                 raise ValueError(msg)
             return f"result_{executable.index}"
 
     executor = RecordedExecutor(
-        executables=[Executable(i, lambda: None) for i in range(4)],
+        executables=[Executable(i, lambda: "unused") for i in range(4)],
         max_concurrency=2,
         completion_config=CompletionConfig(min_successful=2),
         sub_type_top="TOP",
@@ -5532,7 +5551,7 @@ def test_resumed_batch_settles_recorded_terminal_items_before_completing():
         operation_id_namespace=_StubNamespace(),
     )
 
-    execution_state = Mock()
+    execution_state: Mock = Mock()
     execution_state.get_checkpoint_result.side_effect = lambda operation_id: (
         CheckpointedResult.create_from_operation(
             Operation(
@@ -5542,10 +5561,11 @@ def test_resumed_batch_settles_recorded_terminal_items_before_completing():
             )
         )
     )
-    executor_context = Mock()
+    executor_context: Mock = Mock()
     executor_context._parent_id = "batch"  # noqa: SLF001
 
-    result = executor.execute(execution_state, executor_context)
+    with patch.object(CompletionPolicy, "evaluate", evaluate_and_signal):
+        result: BatchResult[str] = executor.execute(execution_state, executor_context)
 
     assert [item.status for item in result.all] == [
         BatchItemStatus.SUCCEEDED,
