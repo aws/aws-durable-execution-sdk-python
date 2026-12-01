@@ -119,8 +119,9 @@ class LlmStoppedError(AiError):
     Experimental. It can change or be removed in any release.
 
     Examples are a guardrail that intervened, a filtered reply, and a reply
-    with no ``stopReason``. The reply is not returned. :attr:`stop_reason` is
-    the Converse ``stopReason``, or ``None`` when the reply has none. A custom
+    with no stop reason. The reply is not returned. :attr:`stop_reason` is
+    the model's stop reason: the Converse ``stopReason`` on Bedrock, or the
+    transport's ``stop_reason``. It is ``None`` when the reply has none. A custom
     retry strategy can read it: ``malformed_model_output`` and
     ``malformed_tool_use`` can succeed on a new reply, and the other reasons
     repeat for the same input.
@@ -147,7 +148,9 @@ class LlmStoppedError(AiError):
 
     @property
     def stop_reason(self) -> str | None:
-        """The Converse ``stopReason``, such as ``guardrail_intervened``."""
+        """The model's stop reason, such as ``guardrail_intervened``: the
+        Converse ``stopReason`` on Bedrock, or the transport's
+        ``stop_reason``."""
         value = _data_field(self.data, "stop_reason")
         return value if isinstance(value, str) else None
 

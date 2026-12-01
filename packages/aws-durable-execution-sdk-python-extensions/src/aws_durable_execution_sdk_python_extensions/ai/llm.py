@@ -160,11 +160,12 @@ class LlmReply:
 
     text: str
     """The reply text."""
-    stop_reason: str
-    """Why the model stopped. ``"end"`` means a complete reply, and ``ask``
-    returns ``text``. ``"max_tokens"`` raises :class:`LlmMaxTokensError`. Any
+    stop_reason: str | None
+    """Why the model stopped. Only ``"end"`` means a complete reply, and
+    ``ask`` returns ``text``. ``"max_tokens"`` raises :class:`LlmMaxTokensError`. Any
     other value, such as ``"content_filtered"``, raises
-    :class:`LlmStoppedError`, and ``text`` is not returned."""
+    :class:`LlmStoppedError`, and ``text`` is not returned. ``None`` means the
+    reply has no stop reason, and raises :class:`LlmStoppedError` too."""
 
 
 LlmTransport = Callable[[LlmRequest], LlmReply]
@@ -176,17 +177,31 @@ Experimental. It can change or be removed in any release.
 """
 
 
-def _answer(reply: LlmReply) -> str:
-    """Return the reply text, or raise when the model did not finish."""
+_TRANSPORT_COMPLETE_STOP_REASONS = frozenset({"end"})
+"""A transport's complete stop reason."""
+
+
+def _answer(reply: LlmReply, complete: frozenset[str]) -> str:
+    """Return the reply text, or raise when the model did not finish.
+
+    ``complete`` lists the stop reasons of a complete reply for the reply's
+    source.
+    """
     if reply.stop_reason == "max_tokens":
         # A retry with the same limit stops at the same place.
         raise LlmMaxTokensError(
             message="The reply stopped at the token limit. Raise max_tokens."
         )
-    if reply.stop_reason != "end":
+    if reply.stop_reason is None:
+        # A reply without a stop reason is not known to be complete. So it is
+        # not checkpointed as an answer.
+        raise LlmStoppedError(
+            message="The reply has no stop reason. The reply is not returned."
+        )
+    if reply.stop_reason not in complete:
         # A guardrail's message, a filtered reply, or a partial reply is not
         # the model's answer. So it is not checkpointed as one.
-        raise LlmStoppedError(stop_reason=str(reply.stop_reason))
+        raise LlmStoppedError(stop_reason=reply.stop_reason)
     return reply.text
 
 
@@ -207,7 +222,7 @@ class Llm:
 
     def __init__(
         self,
-        config: BedrockConfig | None,
+        config: BedrockConfig,
         retry_strategy: Callable[[Exception, int], RetryDecision] | None,
         *,
         transport: LlmTransport | None = None,
@@ -215,9 +230,7 @@ class Llm:
     ) -> None:
         self._config = config
         # The client is created on first use, so a transport never makes one.
-        self._client = LazyClient(
-            "bedrock-runtime", config.client if config is not None else None
-        )
+        self._client = LazyClient("bedrock-runtime", config.client)
         self._retry_strategy = retry_strategy
         self._transport = transport
         self._max_tokens = max_tokens
@@ -243,7 +256,7 @@ class Llm:
         - The reply must fit the 256 KB checkpoint limit.
         - The reply is the step result. So a replay returns it without calling
           the model.
-        - ``ask`` does not check its arguments. Bedrock rejects a request that
+        - ``ask`` does not check its arguments. The model rejects a request that
           it cannot answer, and the step returns that error.
 
         ``ask`` sends the input inside ``<input>`` tags, and its system prompt
@@ -280,11 +293,10 @@ class Llm:
                 request = LlmRequest(
                     system=_ASK_SYSTEM, prompt=message, max_tokens=max_tokens
                 )
-                return _answer(transport(request))
+                return _answer(transport(request), _TRANSPORT_COMPLETE_STOP_REASONS)
             return _answer(
-                self._converse(
-                    (config or BedrockConfig()).with_call_options(bedrock), message
-                )
+                self._converse(config.with_call_options(bedrock), message),
+                _COMPLETE_STOP_REASONS,
             )
 
         return str(
@@ -315,17 +327,10 @@ class Llm:
                 "guardrailVersion": config.guardrail.version,
             }
         response = self._client.get().converse(**fields)
-        stop_reason = response.get("stopReason")
-        if stop_reason is None:
-            # A reply without a stop reason is not known to be complete. So it
-            # is not checkpointed as an answer.
-            raise LlmStoppedError(
-                message="The reply has no stop reason. The reply is not returned."
-            )
         content = response.get("output", {}).get("message", {}).get("content", [])
         return LlmReply(
             text="".join(block.get("text", "") for block in content),
-            stop_reason="end" if stop_reason in _COMPLETE_STOP_REASONS else stop_reason,
+            stop_reason=response.get("stopReason"),
         )
 
 
@@ -333,7 +338,7 @@ def llm(
     destination: BedrockConfig | None = None,
     *,
     transport: LlmTransport | None = None,
-    max_tokens: int = DEFAULT_ASK_MAX_TOKENS,
+    max_tokens: int | None = None,
     retry_strategy: Callable[[Exception, int], RetryDecision] | None = None,
 ) -> Llm:
     """Create the ``ask`` operation of a large language model.
@@ -366,20 +371,32 @@ def llm(
         transport: Your own function that sends the request, for a model that
             is not on Bedrock. Do not combine it with ``destination``.
         max_tokens: The reply limit in tokens that ``ask`` passes to
-            ``transport``. The Bedrock destination uses
-            ``BedrockConfig.max_tokens`` instead.
+            ``transport``, 1024 by default. Allowed only with ``transport``:
+            on Bedrock, set ``BedrockConfig.max_tokens``.
         retry_strategy: The step retry strategy. The default is the SDK's
             default step retry strategy.
 
     Raises:
-        TypeError: When ``destination`` is not a :class:`BedrockConfig`, or
-            both ``destination`` and ``transport`` are set.
+        TypeError: When ``destination`` is not a :class:`BedrockConfig`, both
+            ``destination`` and ``transport`` are set, or ``max_tokens`` is set
+            without ``transport``.
     """
     if transport is not None:
         if destination is not None:
             msg = "llm() takes only one of destination and transport."
             raise TypeError(msg)
-        return Llm(None, retry_strategy, transport=transport, max_tokens=max_tokens)
+        return Llm(
+            BedrockConfig(),
+            retry_strategy,
+            transport=transport,
+            max_tokens=max_tokens if max_tokens is not None else DEFAULT_ASK_MAX_TOKENS,
+        )
+    if max_tokens is not None:
+        msg = (
+            "llm() takes max_tokens only with transport. "
+            "Set BedrockConfig.max_tokens instead."
+        )
+        raise TypeError(msg)
     if destination is None:
         destination = BedrockConfig()
     if not isinstance(destination, BedrockConfig):

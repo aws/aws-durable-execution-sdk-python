@@ -115,7 +115,8 @@ model = llm(transport=my_transport, max_tokens=512)
 
 - `ask` builds `system` and `prompt` for you. The input is inside `<input>` tags, and the system prompt says it is data. Send both as they are.
 - Return `stop_reason="end"` for a complete reply. `"max_tokens"` raises `LlmMaxTokensError`. Any other value raises `LlmStoppedError`, and the text is not checkpointed.
-- `max_tokens=` on `llm()` sets `request.max_tokens`, 1024 by default. `bedrock=BedrockCallOptions(...)` on `ask` does not apply.
+- `max_tokens=` on `llm()` sets `request.max_tokens`, 1024 by default. It is allowed only with `transport`: on Bedrock, set `BedrockConfig.max_tokens`. `bedrock=BedrockCallOptions(...)` on `ask` does not apply to a transport.
+- Only `"end"` counts as complete. A transport that forwards a raw stop reason such as `end_turn` must map it to `"end"`. `stop_reason=None` means no stop reason, and raises `LlmStoppedError`.
 - Raise an exception to fail the attempt.
 
 ## Model limits

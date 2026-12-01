@@ -228,7 +228,7 @@ def test_matches_the_boto3_request_shape() -> None:
     with Stubber(client) as stubber:
         stubber.add_response("converse", reply("ok"))
         assert model._converse(config, "Question: Q?") == LlmReply(
-            text="ok", stop_reason="end"
+            text="ok", stop_reason="end_turn"
         )
 
 
@@ -343,3 +343,44 @@ def test_a_replay_does_not_call_the_transport_again(run_ai: Any) -> None:
 def test_destination_and_transport_cannot_be_combined() -> None:
     with pytest.raises(TypeError, match="only one of destination and transport"):
         llm(BedrockConfig(), transport=FakeTransport())
+
+
+def test_a_transport_reply_without_a_stop_reason_raises_llm_stopped_error(
+    run_ai: Any,
+) -> None:
+    transport = FakeTransport(LlmReply(text="x", stop_reason=None))
+    model = llm(transport=transport, retry_strategy=no_retry)
+
+    value, _ = run_ai(lambda context: model.ask(context, "Q?"))
+
+    assert value["error"] == "LlmStoppedError"
+    assert value["stop_reason"] is None
+    assert "no stop reason" in value["message"]
+
+
+def test_only_end_is_complete_from_a_transport(run_ai: Any) -> None:
+    transport = FakeTransport(LlmReply(text="partial", stop_reason="end_turn"))
+    model = llm(transport=transport, retry_strategy=no_retry)
+
+    value, _ = run_ai(lambda context: model.ask(context, "Q?"))
+
+    assert value["error"] == "LlmStoppedError"
+    assert value["stop_reason"] == "end_turn"
+
+
+def test_a_raw_bedrock_stop_reason_of_end_is_not_complete(run_ai: Any) -> None:
+    model = llm(
+        BedrockConfig(client=FakeBedrock(reply("hi", "end"))), retry_strategy=no_retry
+    )
+
+    value, _ = run_ai(lambda context: model.ask(context, "Q?"))
+
+    assert value["error"] == "LlmStoppedError"
+    assert value["stop_reason"] == "end"
+
+
+def test_max_tokens_is_allowed_only_with_a_transport() -> None:
+    with pytest.raises(TypeError, match="max_tokens only with transport"):
+        llm(max_tokens=64)
+    with pytest.raises(TypeError, match="max_tokens only with transport"):
+        llm(BedrockConfig(), max_tokens=64)
