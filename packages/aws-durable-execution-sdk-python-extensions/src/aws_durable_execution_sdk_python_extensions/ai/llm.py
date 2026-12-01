@@ -153,7 +153,11 @@ def bedrock_transport(config: BedrockConfig | None = None) -> LlmTransport:
 
     Example::
 
-        model = llm(bedrock_transport(BedrockConfig(model_id="global.anthropic.claude-sonnet-5-5")))
+        model = llm(
+            bedrock_transport(
+                BedrockConfig(model_id="global.anthropic.claude-sonnet-5-5")
+            )
+        )
 
     Args:
         config: The model. The default is :data:`DEFAULT_LLM_MODEL_ID`.
