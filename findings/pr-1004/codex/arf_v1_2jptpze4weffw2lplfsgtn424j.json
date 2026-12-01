@@ -1,0 +1,1 @@
+{"finding_digest":"d25f37e49cb10a5b696f596469b79ae279be1f8fffb580bea4a07557cbc02327","finding_id":"arf_v1_2jptpze4weffw2lplfsgtn424j","identity_key":"extensions/ai/llm.py::llm::design-approval-before-implementation","pull_request_number":1004,"repository":{"full_name":"aws/aws-durable-execution-sdk-python","id":1052903600},"reviewer":"codex","schema_version":1}
