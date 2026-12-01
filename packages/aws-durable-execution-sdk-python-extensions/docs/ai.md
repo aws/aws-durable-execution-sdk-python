@@ -127,9 +127,8 @@ model = llm(my_transport, max_tokens=512)
 ```
 
 - `ask` builds `system` and `prompt` for you. The input is inside `<input>` tags, and the system prompt says it is data. Send both as they are.
-- Return `stop_reason="end"` for a complete reply. `"max_tokens"` raises `LlmMaxTokensError`. Any other value raises `LlmStoppedError`, and the text is not checkpointed.
+- Return `stop_reason="end"` for a complete reply. `"max_tokens"` raises `LlmMaxTokensError`. Any other value, or `None`, raises `LlmStoppedError`, and the text is not checkpointed. A transport that forwards a raw stop reason must map a complete reply, such as `end_turn`, to `"end"`, and a reply cut at the token limit, such as `length`, to `"max_tokens"`.
 - `request.max_tokens` is the limit from `llm()` or from the call.
-- Only `"end"` counts as complete. A transport that forwards a raw stop reason must map a complete reply, such as `end_turn`, to `"end"`, and a reply cut at the token limit, such as `length`, to `"max_tokens"`. `stop_reason=None` means no stop reason, and raises `LlmStoppedError`.
 - Raise an exception to fail the attempt.
 
 ## Model limits
