@@ -42,8 +42,8 @@ jobs:
       id-token: write
     # The pinned SHA also selects the runner and telemetry-extension revision the shared
     # workflow installs, so it must be reachable from a branch. It is the merge commit of
-    # aws-durable-execution-conformance-tests PR #185 on that repository's main branch.
-    uses: aws/aws-durable-execution-conformance-tests/.github/workflows/telemetry-suite.yml@86f6e621a51f19b492b30015376594b9d362c33f
+    # aws-durable-execution-conformance-tests on that repository's main branch.
+    uses: aws/aws-durable-execution-conformance-tests/.github/workflows/telemetry-suite.yml@7da489b3fdde9bed13544e109ab9542b7e969a97
     with:
       language: python
       resource_prefix: python
