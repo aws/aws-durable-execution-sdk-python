@@ -10,8 +10,9 @@ The exports match ``@aws/durable-execution-sdk-js-extras/ai``:
 
 - :func:`decider` returns ``check``, ``classify``, ``label``, and ``score``.
   Each one asks a Strands Decider one typed question in one step.
-- :func:`llm` returns ``ask``, which asks a model on Amazon Bedrock one
-  question in one step and returns its reply as text.
+- :func:`llm` returns ``ask``, which asks a model on Amazon Bedrock, or a
+  model behind your own ``transport``, one question in one step and returns
+  its reply as text.
 - :func:`agentcore_transport`, :func:`sagemaker_transport`, and
   :func:`lambda_transport` reach a Strands Decider on AWS.
 """
@@ -30,6 +31,9 @@ from aws_durable_execution_sdk_python_extensions.ai.llm import (
     BedrockConfig,
     BedrockGuardrail,
     Llm,
+    LlmReply,
+    LlmRequest,
+    LlmTransport,
     llm,
 )
 from aws_durable_execution_sdk_python_extensions.ai.subtypes import AiOperationSubType
@@ -56,7 +60,10 @@ __all__ = [
     "DeciderTransport",
     "Llm",
     "LlmMaxTokensError",
+    "LlmReply",
+    "LlmRequest",
     "LlmStoppedError",
+    "LlmTransport",
     "agentcore_transport",
     "decider",
     "lambda_transport",
