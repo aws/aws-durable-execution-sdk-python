@@ -20,6 +20,14 @@ from src.step import step_with_on_pause
 from test.conftest import deserialize_operation_payload
 
 
+def _count_events(runner: DurableFunctionTestRunner, arn: str, event_type: str) -> int:
+    return sum(
+        1
+        for event in runner.get_execution_history(arn).events
+        if event.event_type == event_type
+    )
+
+
 def _wait_for_message(sqs: Mock) -> None:
     deadline = time.monotonic() + 10
     while time.monotonic() < deadline and not sqs.send_message.called:
@@ -50,6 +58,11 @@ def test_step_with_on_pause_sends_arn_then_resumes(monkeypatch: pytest.MonkeyPat
             "attempt": 1,
             "error": "Partner API unavailable on attempt 1",
         }
+
+        # Paused: attempt 2 does not start until the execution is resumed.
+        threading.Event().wait(0.3)
+        assert _count_events(runner, arn, "StepFailed") == 1
+        assert _count_events(runner, arn, "ExecutionSucceeded") == 0
 
         step_with_on_pause.resume_handler(
             {"Records": [{"body": kwargs["MessageBody"]}]}, None
