@@ -28,6 +28,15 @@ def _count_events(runner: DurableFunctionTestRunner, arn: str, event_type: str) 
     )
 
 
+def _wait_for_event(
+    runner: DurableFunctionTestRunner, arn: str, event_type: str
+) -> None:
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline and _count_events(runner, arn, event_type) == 0:
+        threading.Event().wait(0.01)
+    assert _count_events(runner, arn, event_type) >= 1
+
+
 def _wait_for_message(sqs: Mock) -> None:
     deadline = time.monotonic() + 10
     while time.monotonic() < deadline and not sqs.send_message.called:
@@ -59,8 +68,9 @@ def test_step_with_on_pause_sends_arn_then_resumes(monkeypatch: pytest.MonkeyPat
             "error": "Partner API unavailable on attempt 1",
         }
 
-        # Paused: attempt 2 does not start until the execution is resumed.
-        threading.Event().wait(0.3)
+        # Paused: the first invocation ends, and attempt 2 does not start
+        # until the execution is resumed.
+        _wait_for_event(runner, arn, "InvocationCompleted")
         assert _count_events(runner, arn, "StepFailed") == 1
         assert _count_events(runner, arn, "ExecutionSucceeded") == 0
 
