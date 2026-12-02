@@ -551,6 +551,28 @@ _STEP_SEMANTICS_UNSET: StepSemantics = cast("StepSemantics", object())
 
 
 @dataclass(frozen=True)
+class StepPauseInfo:
+    """Information passed to StepConfig.on_pause.
+
+    Experimental; may change or be removed in a future release.
+
+    Args:
+        durable_execution_arn: ARN of the paused durable execution. Pass it
+            to ResumeDurableExecution to resume the execution.
+        step_id: Operation id of the step.
+        step_name: Name of the step. None when the step has no name.
+        attempt: The 1-based attempt that failed and paused the execution.
+        error: The error that the failed attempt raised.
+    """
+
+    durable_execution_arn: str
+    step_id: str
+    step_name: str | None
+    attempt: int
+    error: Exception
+
+
+@dataclass(frozen=True)
 class StepConfig:
     """Configuration for a step.
 
@@ -586,12 +608,32 @@ class StepConfig:
             Replay compares the subtype with the checkpoint. So changing the
             subtype of an existing step is a breaking change for executions
             in flight.
+
+        on_pause: Experimental; may change or be removed in a future release.
+            A function that the SDK calls with a StepPauseInfo after it
+            paused the execution for a failed attempt (RetryDecision.pause).
+            For example, it can send the execution ARN to an SQS queue, and a
+            consumer of the queue later calls ResumeDurableExecution.
+            The SDK calls it only after the PauseDurableExecution call
+            succeeded, and waits for it before the invocation ends. It is not
+            called when the attempt does not pause, when the pause call
+            fails, or when the service client cannot pause.
+            The call is not checkpointed and does not run on replay. So it
+            runs at most once per pause, and its work can be lost if the
+            invocation crashes or times out during the call. Use the
+            EventBridge "Durable Execution Status Change" event with status
+            PAUSED as a backup signal.
+            If it raises, the SDK logs a warning and the invocation still
+            ends with the execution paused. Its time counts toward the
+            function timeout. The execution role needs permission for what
+            it calls, for example sqs:SendMessage.
     """
 
     retry_strategy: Callable[[Exception, int], RetryDecision] | None = None
     step_semantics: StepSemantics = _STEP_SEMANTICS_UNSET
     serdes: SerDes | None = None
     sub_type: str | None = field(default=None, kw_only=True)
+    on_pause: Callable[[StepPauseInfo], None] | None = field(default=None, kw_only=True)
     # Private. True when the caller set step_semantics. It is not an init
     # field, so dataclasses.replace, which passes the stored value, sets it.
     # A replaced config can then only lose the execution default, never
@@ -832,9 +874,19 @@ class CallbackConfig:
 
 @dataclass(frozen=True)
 class WaitForCallbackConfig(CallbackConfig):
-    """Configuration for wait for callback."""
+    """Configuration for wait for callback.
+
+    Args:
+        retry_strategy: Retry strategy of the submitter step.
+
+        on_pause: Experimental; may change or be removed in a future release.
+            StepConfig.on_pause of the submitter step. The SDK calls it after
+            retry_strategy paused the execution for a failed submitter
+            attempt. See StepConfig.on_pause.
+    """
 
     retry_strategy: Callable[[Exception, int], RetryDecision] | None = None
+    on_pause: Callable[[StepPauseInfo], None] | None = field(default=None, kw_only=True)
 
 
 # region Jitter
