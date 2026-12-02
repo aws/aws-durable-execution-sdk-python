@@ -623,6 +623,8 @@ class StepConfig:
             invocation crashes or times out during the call. Use the
             EventBridge "Durable Execution Status Change" event with status
             PAUSED as a backup signal.
+            It runs while the execution status is PAUSING, and a
+            ResumeDurableExecution call in that status cancels the pause.
             If it raises, the SDK logs a warning and the invocation still
             ends with the execution paused. Its time counts toward the
             function timeout. The execution role needs permission for what
