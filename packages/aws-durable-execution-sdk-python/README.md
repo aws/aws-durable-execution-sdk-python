@@ -260,7 +260,7 @@ RETRY_PAUSE_AND_NOTIFY = StepConfig(
 - The SDK calls `on_pause` only after the `PauseDurableExecution` call succeeded, and waits for it before the invocation ends. It is not called when the attempt does not pause, when the pause call fails, or when the client cannot pause.
 - `on_pause` is not checkpointed and does not run on replay. So it runs at most once per pause. If the invocation crashes or times out during `on_pause`, its work can be lost. Use the EventBridge `Durable Execution Status Change` event with status `PAUSED` as a backup signal.
 - If `on_pause` raises, the SDK logs a warning and the execution stays paused. The error does not fail the step.
-- `on_pause` runs while the execution status is `PAUSING`. A `ResumeDurableExecution` call in that status cancels the pause. So resume from the queue only when the execution should continue.
+- A `ResumeDurableExecution` call while the paused invocation still runs can cancel the pause or fail with `ResourceConflictException`. So resume from the queue only when the execution should continue.
 - The time of `on_pause` counts toward the function timeout.
 - Give the execution role permission for what `on_pause` calls, for example `sqs:SendMessage` on the queue.
 - `WaitForCallbackConfig.on_pause` sets `on_pause` for the `wait_for_callback` submitter step.

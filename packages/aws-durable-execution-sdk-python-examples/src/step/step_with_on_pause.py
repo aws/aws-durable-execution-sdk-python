@@ -9,13 +9,13 @@ environment variable. Create the queue and set PAUSED_QUEUE_URL yourself.
 Without the variable, on_pause raises, the SDK logs a warning, and the
 execution stays paused.
 
-resume_handler below is a sample consumer that calls ResumeDurableExecution
-with each ARN, and the next attempt then runs. Run it only when the
-executions should continue, for example after the partner API recovers.
-on_pause runs while the status is PAUSING, and a resume in that status
-cancels the pause. A resume before the status is PAUSING or PAUSED returns
-ResourceConflictException, so resume_handler raises and the message stays in
-the queue.
+resume_handler below is a sample consumer with the queue as its event source
+and a batch size of 1. It calls ResumeDurableExecution with the ARN, and the
+next attempt then runs. Turn it on only when the executions should continue,
+for example after the partner API recovers. A resume while the paused
+invocation still runs can cancel the pause or fail with
+ResourceConflictException. If the call fails, resume_handler raises and SQS
+delivers the message again.
 
 on_pause runs at most once per pause, and it does not run on replay. Use the
 EventBridge "Durable Execution Status Change" event with status PAUSED as a
@@ -87,10 +87,8 @@ def handler(_event: Any, context: DurableContext) -> str:
 
 
 def resume_handler(event: dict[str, Any], _context: Any) -> None:
-    """Consume the paused queue and resume each execution."""
-    client = boto3.client("lambda")
-    for record in event["Records"]:
-        message = json.loads(record["body"])
-        client.resume_durable_execution(
-            DurableExecutionArn=message["durableExecutionArn"]
-        )
+    """Resume the execution in one message of the paused queue."""
+    message = json.loads(event["Records"][0]["body"])
+    boto3.client("lambda").resume_durable_execution(
+        DurableExecutionArn=message["durableExecutionArn"]
+    )
