@@ -5,8 +5,12 @@ in a future release.
 
 The step pauses the execution after its first failed attempt. After the pause,
 on_pause sends the execution ARN to the queue in the PAUSED_QUEUE_URL
-environment variable. A consumer of the queue, such as resume_handler below,
-later calls ResumeDurableExecution with that ARN, and the next attempt runs.
+environment variable. A consumer of the queue later calls
+ResumeDurableExecution with that ARN, and the next attempt runs.
+resume_handler below is a sample consumer: deploy it as a separate function
+with the queue as its event source. Create the queue and set PAUSED_QUEUE_URL
+yourself. Without the variable, on_pause raises, the SDK logs a warning, and
+the execution stays paused.
 
 on_pause runs at most once per pause, and it does not run on replay. Use the
 EventBridge "Durable Execution Status Change" event with status PAUSED as a

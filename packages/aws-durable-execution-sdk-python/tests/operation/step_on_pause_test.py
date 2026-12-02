@@ -125,6 +125,18 @@ def test_on_pause_runs_with_info_after_successful_pause():
     assert [c[0] for c in order.mock_calls] == ["pause", "on_pause"]
 
 
+def test_pause_without_on_pause_logs_no_warning():
+    """A successful pause without on_pause suspends untimed and logs nothing."""
+    state = _state(_checkpoint(OperationStatus.READY))
+    logger = _logger()
+
+    with pytest.raises(SuspendExecution) as exc_info:
+        _run(state, StepConfig(retry_strategy=_pause), logger)
+
+    assert not isinstance(exc_info.value, TimedSuspendExecution)
+    logger.warning.assert_not_called()
+
+
 def test_on_pause_step_name_is_none_without_name():
     state = _state(CheckpointedResult.create_not_found())
     on_pause = Mock()
