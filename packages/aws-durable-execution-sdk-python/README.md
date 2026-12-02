@@ -250,7 +250,9 @@ def send_to_paused_queue(info: StepPauseInfo) -> None:
 
 
 RETRY_PAUSE_AND_NOTIFY = StepConfig(
-    retry_strategy=create_retry_strategy(RetryStrategyConfig(pause_every=5)),
+    retry_strategy=create_retry_strategy(
+        RetryStrategyConfig(max_attempts=20, pause_every=5)
+    ),
     on_pause=send_to_paused_queue,
 )
 ```

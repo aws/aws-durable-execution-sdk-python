@@ -206,6 +206,24 @@ def test_on_pause_error_is_logged_and_execution_stays_paused():
     assert "Error: ValueError: queue down" in message
 
 
+def test_on_pause_error_warning_names_operation_id_without_name():
+    state = _state(CheckpointedResult.create_not_found())
+    on_pause = Mock(side_effect=ValueError("queue down"))
+    logger = _logger()
+
+    with pytest.raises(SuspendExecution):
+        _run(
+            state,
+            StepConfig(retry_strategy=_pause, on_pause=on_pause),
+            logger,
+            identifier=_identifier(name=None),
+        )
+
+    warning_args = logger.warning.call_args.args
+    message = warning_args[0] % warning_args[1:]
+    assert f"attempt 1 of step {_OPERATION_ID}." in message
+
+
 @pytest.mark.parametrize("status", [OperationStatus.PENDING, OperationStatus.SUCCEEDED])
 def test_on_pause_not_called_on_replay(status: OperationStatus):
     """Replay of the paused step (pending retry, or done after resume) skips on_pause."""
