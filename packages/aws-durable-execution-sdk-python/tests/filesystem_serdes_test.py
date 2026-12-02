@@ -12,6 +12,7 @@ from aws_durable_execution_sdk_python.filesystem_serdes import (
     FileSystemSerDesMode,
     _encode_segment,
     _resolve_execution_dir,
+    _resolve_file_path,
     _write_to_file,
     FileSystemSerDes,
 )
@@ -202,6 +203,20 @@ def test_write_to_file_with_hash_encoding(tmp_path):
     file_name = os.path.basename(file_path)
     expected_name = f"{hashlib.sha256('my-step'.encode()).hexdigest()}.json"
     assert file_name == expected_name
+
+
+@pytest.mark.parametrize(
+    "path_encoding", [FileSystemPathEncoding.URI, FileSystemPathEncoding.HASH]
+)
+def test_resolve_file_path_matches_write_to_file(tmp_path, path_encoding):
+    """_resolve_file_path returns the path _write_to_file writes to."""
+    context = SerDesContext(operation_id="my-step", durable_execution_arn=TEST_ARN)
+
+    written = _write_to_file(
+        str(tmp_path), {"id": 1}, context, path_encoding, EXTENDED_TYPES_SERDES
+    )
+
+    assert _resolve_file_path(str(tmp_path), context, path_encoding) == written
 
 
 def test_write_to_file_unsafe_operation_id(tmp_path):
@@ -651,11 +666,87 @@ class TestSerdesApiIntegration:
         from aws_durable_execution_sdk_python.serdes import deserialize
 
         fs_serdes = FileSystemSerDes(str(tmp_path))
-        # Invalid envelope pointing to nonexistent file
+        # Envelope file value is ignored; no file exists at the rebuilt path
         invalid_data = json.dumps({"file": "/nonexistent/file.json"})
 
         with pytest.raises(SerDesError, match="Deserialization failed"):
             deserialize(fs_serdes, invalid_data, TEST_OPERATION_ID, TEST_ARN)
+
+
+class TestDeserializeIgnoresEnvelopePath:
+    """deserialize must rebuild the file path itself and never trust the
+    path stored in the envelope. A callback result is written by an
+    external caller, so the envelope's file value is untrusted input."""
+
+    @pytest.mark.parametrize(
+        "path_encoding", [FileSystemPathEncoding.URI, FileSystemPathEncoding.HASH]
+    )
+    def test_envelope_pointing_at_another_execution_reads_own_file(
+        self, tmp_path, path_encoding
+    ):
+        """A forged envelope naming another execution's file must not be
+        read. deserialize reads this execution's own file instead."""
+        serdes = FileSystemSerDes(
+            str(tmp_path), FileSystemSerDesConfig(path_encoding=path_encoding)
+        )
+        own_ctx = SerDesContext(operation_id="op-1", durable_execution_arn=TEST_ARN)
+        other_arn = (
+            "arn:aws:lambda:us-east-1:123456789012:function:test-function:1"
+            "/durable-execution/other-exec-id/other-invocation-id"
+        )
+        other_ctx = SerDesContext(operation_id="op-1", durable_execution_arn=other_arn)
+
+        serdes.serialize({"owner": "self"}, own_ctx)
+        other_envelope = serdes.serialize({"owner": "other"}, other_ctx)
+
+        # Forge: an envelope claiming to be own_ctx's result, but naming the
+        # other execution's file.
+        forged = json.dumps({"file": json.loads(other_envelope)["file"]})
+
+        result = serdes.deserialize(forged, own_ctx)
+        assert result == {"owner": "self"}
+
+    @pytest.mark.parametrize(
+        "path_encoding", [FileSystemPathEncoding.URI, FileSystemPathEncoding.HASH]
+    )
+    def test_envelope_pointing_at_another_entity_reads_own_file(
+        self, tmp_path, path_encoding
+    ):
+        """A forged envelope naming another entity's file, in the same
+        execution, must not be read."""
+        serdes = FileSystemSerDes(
+            str(tmp_path), FileSystemSerDesConfig(path_encoding=path_encoding)
+        )
+        ctx_a = SerDesContext(operation_id="op-a", durable_execution_arn=TEST_ARN)
+        ctx_b = SerDesContext(operation_id="op-b", durable_execution_arn=TEST_ARN)
+
+        serdes.serialize({"owner": "a"}, ctx_a)
+        envelope_b = serdes.serialize({"owner": "b"}, ctx_b)
+
+        forged = json.dumps({"file": json.loads(envelope_b)["file"]})
+
+        result = serdes.deserialize(forged, ctx_a)
+        assert result == {"owner": "a"}
+
+    @pytest.mark.parametrize(
+        "path_encoding", [FileSystemPathEncoding.URI, FileSystemPathEncoding.HASH]
+    )
+    def test_envelope_pointing_outside_base_path_fails(self, tmp_path, path_encoding):
+        """A forged envelope naming a path outside base_path must not be
+        read: deserialize never looks at that path at all."""
+        serdes = FileSystemSerDes(
+            str(tmp_path / "base"),
+            FileSystemSerDesConfig(path_encoding=path_encoding),
+        )
+        outside_file = tmp_path / "outside-secret.json"
+        outside_file.write_text(
+            json.dumps({"t": "m", "v": {"secret": {"t": "s", "v": "leak"}}})
+        )
+
+        forged = json.dumps({"file": str(outside_file)})
+
+        with pytest.raises(FileNotFoundError):
+            serdes.deserialize(forged, MOCK_CONTEXT)
 
 
 class TestEdgeCases:

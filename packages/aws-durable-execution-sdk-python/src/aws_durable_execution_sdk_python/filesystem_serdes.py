@@ -144,6 +144,19 @@ def _resolve_execution_dir(
     return os.path.join(base_path, _encode_segment(arn, path_encoding))
 
 
+def _resolve_file_path(
+    base_path: str,
+    context: SerDesContext,
+    path_encoding: FileSystemPathEncoding,
+) -> str:
+    """Path for one entity of one execution; used by serialize and deserialize."""
+    dir_path: str = _resolve_execution_dir(
+        base_path, context.durable_execution_arn, path_encoding
+    )
+    file_name: str = f"{_encode_segment(context.operation_id, path_encoding)}.json"
+    return os.path.join(dir_path, file_name)
+
+
 def _write_to_file(
     base_path: str,
     value: Any,
@@ -152,12 +165,8 @@ def _write_to_file(
     value_serdes: SerDes[Any],
 ) -> str:
     """Write value as serialized string to a file and return the file path."""
-    dir_path: str = _resolve_execution_dir(
-        base_path, context.durable_execution_arn, path_encoding
-    )
-    os.makedirs(dir_path, exist_ok=True)
-    file_name: str = f"{_encode_segment(context.operation_id, path_encoding)}.json"
-    file_path: str = os.path.join(dir_path, file_name)
+    file_path: str = _resolve_file_path(base_path, context, path_encoding)
+    os.makedirs(os.path.dirname(file_path), exist_ok=True)
     serialized: str = value_serdes.serialize(value, context)
     with open(file_path, "w", encoding="utf-8") as f:
         f.write(serialized)
@@ -186,6 +195,8 @@ class FileSystemSerDes(SerDes[Any]):
     - {"data": "<inline JSON>"} — value stored inline (OVERFLOW mode, under threshold)
     - {"file": "<path>"} — value stored in a file
     - {"file": "<path>", "preview": {...}} — file pointer with inline preview
+
+    The "file" value is informational; deserialize rebuilds the path from the context.
 
     Example:
         # Always write to S3 Files mount (default)
@@ -252,12 +263,15 @@ class FileSystemSerDes(SerDes[Any]):
         """Deserialize from a JSON envelope string.
 
         Reads from file if envelope contains a file pointer, otherwise parses
-        inline data.
+        inline data. Ignores the envelope's file value and rebuilds the path.
         """
         envelope: dict[str, Any] = json.loads(data)
 
         if "file" in envelope:
-            with open(envelope["file"], encoding="utf-8") as f:
+            file_path: str = _resolve_file_path(
+                self._base_path, serdes_context, self._path_encoding
+            )
+            with open(file_path, encoding="utf-8") as f:
                 file_content: str = f.read()
             return self._value_serdes.deserialize(file_content, serdes_context)
 
