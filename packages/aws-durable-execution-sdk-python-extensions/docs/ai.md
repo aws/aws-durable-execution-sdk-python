@@ -83,19 +83,53 @@ on_a_server = decider(
 
 ## `llm()`
 
-```python
-from aws_durable_execution_sdk_python_extensions.ai import BedrockCallOptions, BedrockConfig, llm
+`llm()` sends each request through a transport. The default is `bedrock_transport()`.
 
-model = llm(BedrockConfig(model_id="global.anthropic.claude-sonnet-5-5", max_tokens=2048))
-short = model.ask(context, "Summarize.", text, bedrock=BedrockCallOptions(max_tokens=100))
+```python
+from aws_durable_execution_sdk_python_extensions.ai import BedrockConfig, bedrock_transport, llm
+
+model = llm(
+    bedrock_transport(BedrockConfig(model_id="global.anthropic.claude-sonnet-5-5")),
+    max_tokens=2048,
+)
+short = model.ask(context, "Summarize.", text, max_tokens=100)
 ```
 
-- The default model is Claude Haiku 5.5 (`global.anthropic.claude-haiku-5-5`, exported as `DEFAULT_LLM_MODEL_ID`). Bedrock has no alias that follows the newest model of a family. So the default is pinned, and a later release moves it to a newer model. Set `model_id` to keep one model.
-- `llm()` takes one destination. This release supports `BedrockConfig` only.
-- `ask` sends a temperature only when you set one, because some newer models, such as Claude Haiku 5.5, reject it.
-- `system` adds your own instructions after the built-in system prompt. `guardrail=BedrockGuardrail(identifier=..., version=...)` applies a Bedrock guardrail. `client` replaces the default `bedrock-runtime` client.
-- `bedrock=BedrockCallOptions(...)` changes `model_id`, `temperature`, or `max_tokens` for one call.
+- `max_tokens=` sets the reply limit, 1024 by default. Pass `max_tokens=` to `ask` to change it for one call.
+- For another model, create another `llm()` with its own transport.
 - `ask` sends the input inside `<input>` tags, and its system prompt says that the input is data, not instructions. An instruction in the input can still change the reply. So do not use a reply alone to authorize an action.
+
+### `bedrock_transport()`
+
+- The default model is Claude Haiku 5.5 (`global.anthropic.claude-haiku-5-5`, exported as `DEFAULT_LLM_MODEL_ID`). Bedrock has no alias that follows the newest model of a family. So the default is pinned, and a later release moves it to a newer model. Set `model_id` to keep one model.
+- It sends a temperature only when you set `temperature`, because some newer models, such as Claude Haiku 5.5, reject it.
+- `system` adds your own instructions after the built-in system prompt. `guardrail=BedrockGuardrail(identifier=..., version=...)` applies a Bedrock guardrail. `client` replaces the default `bedrock-runtime` client, for example to set a Region.
+- Converse's `end_turn` and `stop_sequence` become `"end"`. Other stop reasons pass through, and a reply with none has `stop_reason=None`.
+
+### A model that is not on Bedrock
+
+Pass your own transport: a function that takes an `LlmRequest` and returns an `LlmReply`.
+
+```python
+from aws_durable_execution_sdk_python_extensions.ai import LlmReply, LlmRequest, llm
+
+
+# Your host's stop reasons, mapped to the ones that ask checks.
+STOP = {"stop": "end", "length": "max_tokens"}
+
+
+def my_transport(request: LlmRequest) -> LlmReply:
+    reply = call_my_model(request.system, request.prompt, request.max_tokens)
+    return LlmReply(text=reply.text, stop_reason=STOP.get(reply.finish_reason, reply.finish_reason))
+
+
+model = llm(my_transport, max_tokens=512)
+```
+
+- `ask` builds `system` and `prompt` for you. The input is inside `<input>` tags, and the system prompt says it is data. Send both as they are.
+- Return `stop_reason="end"` for a complete reply. `"max_tokens"` raises `LlmMaxTokensError`. Any other value, or `None`, raises `LlmStoppedError`, and the text is not checkpointed. A transport that forwards a raw stop reason must map a complete reply, such as `end_turn`, to `"end"`, and a reply cut at the token limit, such as `length`, to `"max_tokens"`.
+- `request.max_tokens` is the limit from `llm()` or from the call.
+- Raise an exception to fail the attempt.
 
 ## Model limits
 
@@ -127,7 +161,7 @@ Every error class extends `AiError`, which extends the SDK's `DurableOperationEr
 | `DeciderError` | The decision model cannot be reached, or answers with an error. `status` is the HTTP status, or `None` when it did not answer. |
 | `DeciderInvalidResponseError` | The decision model's reply is not JSON, has no answers, has the wrong type, has a number that is not finite, has a probability outside 0 to 1 or a score outside the scale (by more than 0.01), or names a choice that is not one of the options |
 | `LlmMaxTokensError` | The `ask` reply stops at `max_tokens`. A retry with the same limit stops at the same place. |
-| `LlmStoppedError` | The `ask` reply stops for another reason, such as a guardrail that intervened, or has no `stopReason`. `stop_reason` says why, or is `None` when the reply had none. |
+| `LlmStoppedError` | The `ask` reply stops for another reason, such as a guardrail that intervened, or has no stop reason (`stop_reason=None`). `stop_reason` says why, or is `None` when the reply had none. |
 
 The step uses the SDK's default step retry strategy, as `context.step` does. Pass `retry_strategy=` to `decider()` or `llm()` to replace it. A custom strategy can read `DeciderError.status` and `LlmStoppedError.stop_reason`. For example, it can stop on status 422, `LlmMaxTokensError`, and `DeciderInvalidResponseError`, because they repeat.
 
@@ -135,10 +169,11 @@ The step uses the SDK's default step retry strategy, as `context.step` does. Pas
 
 | Call | The function's role needs |
 |---|---|
-| `ask` | `bedrock:InvokeModel` on the model, and on the inference profile when the model ID names one. A guardrail also needs `bedrock:ApplyGuardrail`. |
+| `ask` with `bedrock_transport()` (the default) | `bedrock:InvokeModel` on the model, and on the inference profile when the model ID names one. A guardrail also needs `bedrock:ApplyGuardrail`. |
+| `ask` with your own transport | No AWS permission, beyond what your transport calls |
 | `decider()` with an AWS transport | The permission in the [Where the model runs](#where-the-model-runs) table |
 | `decider()` with `endpoint` or your own transport | No AWS permission |
 
 ## Testing
 
-Pass a callable as `transport` to `decider()`, or a fake client as `client=` to an AWS transport or to `BedrockConfig`. The local test runner then runs a handler without AWS credentials or a model server.
+Pass a callable as `transport` to `decider()` or `llm()`, or a fake client as `client=` to an AWS transport or to the `BedrockConfig` of `bedrock_transport()`. The local test runner then runs a handler without AWS credentials or a model server.

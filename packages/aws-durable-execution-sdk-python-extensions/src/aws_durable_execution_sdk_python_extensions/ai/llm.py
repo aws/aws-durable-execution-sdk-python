@@ -29,7 +29,7 @@ from aws_durable_execution_sdk_python_extensions.ai.subtypes import AiOperationS
 
 
 DEFAULT_LLM_MODEL_ID = "global.anthropic.claude-haiku-5-5"
-"""The model that ``ask`` uses when the caller sets none.
+"""The model that :func:`bedrock_transport` uses when the caller sets none.
 
 Experimental. It can change or be removed in any release.
 
@@ -48,15 +48,63 @@ _ASK_SYSTEM = (
     "Reply with the answer only."
 )
 
-_COMPLETE_STOP_REASONS = frozenset({"end_turn", "stop_sequence"})
-"""Stop reasons that end a complete reply."""
+_BEDROCK_COMPLETE_STOP_REASONS = frozenset({"end_turn", "stop_sequence"})
+"""Converse stop reasons that end a complete reply."""
 
 _CLOSING_TAG = re.compile(r"<\s*/\s*input", re.IGNORECASE)
 
 
 @dataclass(frozen=True, kw_only=True)
+class LlmRequest:
+    """One request that ``ask`` sends to a model.
+
+    Experimental. It can change or be removed in any release.
+
+    ``ask`` builds both texts. ``prompt`` holds the question and the input,
+    with the input inside ``<input>`` tags, and ``system`` tells the model
+    that the input is data, not instructions. So a transport sends them as
+    they are.
+    """
+
+    system: str
+    """The system prompt."""
+    prompt: str
+    """The user message: the question, and the input when the call has one."""
+    max_tokens: int
+    """The reply limit in tokens."""
+
+
+@dataclass(frozen=True, kw_only=True)
+class LlmReply:
+    """The model's reply to one :class:`LlmRequest`.
+
+    Experimental. It can change or be removed in any release.
+    """
+
+    text: str
+    """The reply text."""
+    stop_reason: str | None
+    """Why the model stopped. Only ``"end"`` means a complete reply, and
+    ``ask`` returns ``text``. ``"max_tokens"`` raises
+    :class:`LlmMaxTokensError`. Any other value, such as
+    ``"content_filtered"``, raises :class:`LlmStoppedError`, and ``text`` is
+    not returned. ``None`` means the reply has no stop reason, and raises
+    :class:`LlmStoppedError` too. Map your host's token-limit reason, such as
+    ``"length"``, to ``"max_tokens"``."""
+
+
+LlmTransport = Callable[[LlmRequest], LlmReply]
+"""Sends one :class:`LlmRequest` to a large language model and returns its
+:class:`LlmReply`. :func:`bedrock_transport` returns one. Write your own for a
+model that is not on Amazon Bedrock. Raise an exception to fail the attempt.
+
+Experimental. It can change or be removed in any release.
+"""
+
+
+@dataclass(frozen=True, kw_only=True)
 class BedrockGuardrail:
-    """A Bedrock guardrail that ``ask`` passes to Converse.
+    """A Bedrock guardrail that :func:`bedrock_transport` passes to Converse.
 
     Experimental. It can change or be removed in any release.
     """
@@ -68,7 +116,7 @@ class BedrockGuardrail:
 @dataclass(frozen=True, kw_only=True)
 class BedrockConfig:
     """Settings for a model on Amazon Bedrock, called through the Converse
-    API.
+    API by :func:`bedrock_transport`.
 
     Experimental. It can change or be removed in any release.
 
@@ -86,49 +134,89 @@ class BedrockConfig:
     temperature: float | None = None
     """The sampling temperature. It is sent only when set, because some newer
     models, such as Claude Haiku 5.5, reject it."""
-    max_tokens: int = DEFAULT_ASK_MAX_TOKENS
-    """The reply limit in tokens."""
     system: str | None = None
-    """Extra instructions that ``ask`` appends to its own system prompt."""
+    """Extra instructions that follow the system prompt of ``ask``."""
     guardrail: BedrockGuardrail | None = None
-    """A guardrail that ``ask`` passes to Converse."""
-
-    def with_call_options(self, options: BedrockCallOptions | None) -> BedrockConfig:
-        """Return a new config with the fields that ``options`` sets."""
-        if options is None:
-            return self
-        return BedrockConfig(
-            model_id=options.model_id
-            if options.model_id is not None
-            else self.model_id,
-            client=self.client,
-            temperature=(
-                options.temperature
-                if options.temperature is not None
-                else self.temperature
-            ),
-            max_tokens=(
-                options.max_tokens
-                if options.max_tokens is not None
-                else self.max_tokens
-            ),
-            system=self.system,
-            guardrail=self.guardrail,
-        )
+    """A guardrail to pass to Converse."""
 
 
-@dataclass(frozen=True, kw_only=True)
-class BedrockCallOptions:
-    """Settings of the Bedrock model that one ``ask`` call overrides.
+def bedrock_transport(config: BedrockConfig | None = None) -> LlmTransport:
+    """Return a transport that sends each ``ask`` request to a model on
+    Amazon Bedrock, through the Converse API.
 
     Experimental. It can change or be removed in any release.
 
-    A field that is ``None`` keeps the value of the :class:`BedrockConfig`.
-    """
+    :func:`llm` uses it when it gets no ``transport``. The boto3 client is
+    created on the first request. Converse's ``end_turn`` and
+    ``stop_sequence`` become ``"end"``. Every other stop reason passes through
+    as Converse sent it, and a reply with none has ``stop_reason=None``.
 
-    model_id: str | None = None
-    temperature: float | None = None
-    max_tokens: int | None = None
+    Example::
+
+        model = llm(
+            bedrock_transport(
+                BedrockConfig(model_id="global.anthropic.claude-sonnet-5-5")
+            )
+        )
+
+    Args:
+        config: The model. The default is :data:`DEFAULT_LLM_MODEL_ID`.
+    """
+    settings = config if config is not None else BedrockConfig()
+    client = LazyClient("bedrock-runtime", settings.client)
+
+    def send(request: LlmRequest) -> LlmReply:
+        system = (
+            f"{request.system}\n\n{settings.system}"
+            if settings.system
+            else request.system
+        )
+        inference: dict[str, Any] = {"maxTokens": request.max_tokens}
+        # Newer models reject a temperature. So it is sent only when set.
+        if settings.temperature is not None:
+            inference["temperature"] = settings.temperature
+        fields: dict[str, Any] = {
+            "modelId": settings.model_id,
+            "system": [{"text": system}],
+            "messages": [{"role": "user", "content": [{"text": request.prompt}]}],
+            "inferenceConfig": inference,
+        }
+        if settings.guardrail is not None:
+            fields["guardrailConfig"] = {
+                "guardrailIdentifier": settings.guardrail.identifier,
+                "guardrailVersion": settings.guardrail.version,
+            }
+        response = client.get().converse(**fields)
+        content = response.get("output", {}).get("message", {}).get("content", [])
+        stop_reason = response.get("stopReason")
+        return LlmReply(
+            text="".join(block.get("text", "") for block in content),
+            stop_reason=(
+                "end" if stop_reason in _BEDROCK_COMPLETE_STOP_REASONS else stop_reason
+            ),
+        )
+
+    return send
+
+
+def _answer(reply: LlmReply) -> str:
+    """Return the reply text, or raise when the model did not finish."""
+    if reply.stop_reason == "max_tokens":
+        # A retry with the same limit stops at the same place.
+        raise LlmMaxTokensError(
+            message="The reply stopped at the token limit. Raise max_tokens."
+        )
+    if reply.stop_reason is None:
+        # A reply without a stop reason is not known to be complete. So it is
+        # not checkpointed as an answer.
+        raise LlmStoppedError(
+            message="The reply has no stop reason. The reply is not returned."
+        )
+    if reply.stop_reason != "end":
+        # A guardrail's message, a filtered reply, or a partial reply is not
+        # the model's answer. So it is not checkpointed as one.
+        raise LlmStoppedError(stop_reason=reply.stop_reason)
+    return reply.text
 
 
 def _user_message(question: str, value: Any) -> str:
@@ -148,11 +236,12 @@ class Llm:
 
     def __init__(
         self,
-        config: BedrockConfig,
+        transport: LlmTransport,
+        max_tokens: int,
         retry_strategy: Callable[[Exception, int], RetryDecision] | None,
     ) -> None:
-        self._config = config
-        self._client = LazyClient("bedrock-runtime", config.client)
+        self._transport = transport
+        self._max_tokens = max_tokens
         self._retry_strategy = retry_strategy
 
     def ask(
@@ -162,7 +251,7 @@ class Llm:
         input: Any = None,  # noqa: A002 - the name matches the JavaScript SDK
         *,
         name: str | None = None,
-        bedrock: BedrockCallOptions | None = None,
+        max_tokens: int | None = None,
     ) -> str:
         """Return the model's reply as text, in one durable step.
 
@@ -171,12 +260,12 @@ class Llm:
         - ``input`` is optional. It is a string or a value that ``json.dumps``
           can encode. The step serializes it, so an input that cannot be
           encoded fails the step.
-        - The reply is at most ``max_tokens``, 1024 by default. A reply that
-          stops there raises :class:`LlmMaxTokensError`.
+        - The reply is at most ``max_tokens``. A reply that stops there raises
+          :class:`LlmMaxTokensError`.
         - The reply must fit the 256 KB checkpoint limit.
         - The reply is the step result. So a replay returns it without calling
           the model.
-        - ``ask`` does not check its arguments. Bedrock rejects a request that
+        - ``ask`` does not check its arguments. The model rejects a request that
           it cannot answer, and the step returns that error.
 
         ``ask`` sends the input inside ``<input>`` tags, and its system prompt
@@ -191,7 +280,8 @@ class Llm:
             name: The step name. The default is ``llm.ask``. Replay compares
                 the name with the checkpoint. So changing it on an existing
                 call breaks executions in flight.
-            bedrock: Settings of the Bedrock model for this call.
+            max_tokens: The reply limit for this call. The default is the
+                ``max_tokens`` of :func:`llm`.
 
         Raises:
             LlmStoppedError: When the model stops for a reason other than the
@@ -202,10 +292,16 @@ class Llm:
             StepError: When the step fails with any other error after all
                 retries, such as an AWS service error.
         """
-        config = self._config.with_call_options(bedrock)
+        transport = self._transport
+        limit = max_tokens if max_tokens is not None else self._max_tokens
 
         def body() -> str:
-            return self._converse(config, _user_message(question, input))
+            request = LlmRequest(
+                system=_ASK_SYSTEM,
+                prompt=_user_message(question, input),
+                max_tokens=limit,
+            )
+            return _answer(transport(request))
 
         return str(
             run_step(
@@ -217,47 +313,11 @@ class Llm:
             )
         )
 
-    def _converse(self, config: BedrockConfig, message: str) -> str:
-        system = f"{_ASK_SYSTEM}\n\n{config.system}" if config.system else _ASK_SYSTEM
-        inference: dict[str, Any] = {"maxTokens": config.max_tokens}
-        # Newer models reject a temperature. So it is sent only when set.
-        if config.temperature is not None:
-            inference["temperature"] = config.temperature
-        fields: dict[str, Any] = {
-            "modelId": config.model_id,
-            "system": [{"text": system}],
-            "messages": [{"role": "user", "content": [{"text": message}]}],
-            "inferenceConfig": inference,
-        }
-        if config.guardrail is not None:
-            fields["guardrailConfig"] = {
-                "guardrailIdentifier": config.guardrail.identifier,
-                "guardrailVersion": config.guardrail.version,
-            }
-        response = self._client.get().converse(**fields)
-        stop_reason = response.get("stopReason")
-        if stop_reason == "max_tokens":
-            # A retry with the same limit stops at the same place.
-            raise LlmMaxTokensError(
-                message="The reply stopped at the token limit. Raise max_tokens."
-            )
-        if stop_reason is None:
-            # A reply without a stop reason is not known to be complete. So it
-            # is not checkpointed as an answer.
-            raise LlmStoppedError(
-                message="The reply has no stop reason. The reply is not returned."
-            )
-        if stop_reason not in _COMPLETE_STOP_REASONS:
-            # A guardrail's message, a filtered reply, or a partial reply is not
-            # the model's answer. So it is not checkpointed as one.
-            raise LlmStoppedError(stop_reason=stop_reason)
-        content = response.get("output", {}).get("message", {}).get("content", [])
-        return "".join(block.get("text", "") for block in content)
-
 
 def llm(
-    destination: BedrockConfig | None = None,
+    transport: LlmTransport | None = None,
     *,
+    max_tokens: int = DEFAULT_ASK_MAX_TOKENS,
     retry_strategy: Callable[[Exception, int], RetryDecision] | None = None,
 ) -> Llm:
     """Create the ``ask`` operation of a large language model.
@@ -267,14 +327,18 @@ def llm(
     Each call is one durable step that asks the model one question and returns
     its reply as text. :meth:`Llm.ask` lists the limits.
 
-    The model runs on Amazon Bedrock. The default is
-    :data:`DEFAULT_LLM_MODEL_ID`. Use :func:`decider` instead for a yes-or-no
-    answer, one or more of a list of options, or a rating: a decision model is
-    faster, and its answer is always one of the options.
+    ``ask`` builds the prompt, sends it through ``transport``, and checks the
+    stop reason. The default transport is :func:`bedrock_transport`, which
+    calls :data:`DEFAULT_LLM_MODEL_ID` on Amazon Bedrock. Pass
+    ``bedrock_transport(BedrockConfig(...))`` for another Bedrock model, or
+    your own function, which takes an :class:`LlmRequest` and returns an
+    :class:`LlmReply`, for a model elsewhere. Use :func:`decider` instead for
+    a yes-or-no answer, one or more of a list of options, or a rating: a
+    decision model is faster, and its answer is always one of the options.
 
     Example::
 
-        model = llm(BedrockConfig(model_id="global.anthropic.claude-sonnet-5-5"))
+        model = llm()
 
 
         @durable_execution
@@ -282,17 +346,14 @@ def llm(
             return model.ask(context, "Summarize this ticket in one sentence.", ticket)
 
     Args:
-        destination: Where the model runs. This release supports
-            :class:`BedrockConfig` only.
+        transport: The function that sends each request. The default is
+            ``bedrock_transport()``.
+        max_tokens: The reply limit in tokens, 1024 by default.
         retry_strategy: The step retry strategy. The default is the SDK's
             default step retry strategy.
-
-    Raises:
-        TypeError: When ``destination`` is not a :class:`BedrockConfig`.
     """
-    if destination is None:
-        destination = BedrockConfig()
-    if not isinstance(destination, BedrockConfig):
-        msg = "destination must be a BedrockConfig."
-        raise TypeError(msg)
-    return Llm(destination, retry_strategy)
+    return Llm(
+        transport if transport is not None else bedrock_transport(),
+        max_tokens,
+        retry_strategy,
+    )
