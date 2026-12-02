@@ -1,0 +1,1 @@
+{"finding_digest":"c75081ef688aac14d8ee3f9f1c64714db67104fd200edc1f37ff3f094b20cfdd","finding_id":"arf_v1_y5iid33irkwbjwhoh6pryzdrjw","identity_key":"core/config.py::stepconfig.on_pause::missing-post-review-redesign","pull_request_number":1008,"repository":{"full_name":"aws/aws-durable-execution-sdk-python","id":1052903600},"reviewer":"codex","schema_version":1}
