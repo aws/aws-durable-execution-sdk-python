@@ -332,6 +332,7 @@ class ConcurrentExecutor(Generic[CallableType, ResultType]):
             # once per state change and reused for both the completion check
             # and the reason, so user code runs at most once per change.
             decision: CompletionDecision | None = None
+            first_complete_decision: CompletionDecision | None = None
             while True:
                 if needs_snapshot_rebuild:
                     items_snapshot = (
@@ -339,8 +340,15 @@ class ConcurrentExecutor(Generic[CallableType, ResultType]):
                         if self.policy.should_complete is not None
                         else ()
                     )
-                    decision = self.policy.evaluate(succeeded, failed, items_snapshot)
+                    if first_complete_decision is None:
+                        decision = self.policy.evaluate(
+                            succeeded, failed, items_snapshot
+                        )
+                        if decision is not None and decision.complete:
+                            first_complete_decision = decision
                     needs_snapshot_rebuild = False
+                if first_complete_decision is not None:
+                    decision = first_complete_decision
                 if not recorded_unsettled:
                     if self.policy.is_complete(
                         succeeded, failed, items_snapshot, decision
@@ -355,9 +363,16 @@ class ConcurrentExecutor(Generic[CallableType, ResultType]):
                 while (
                     pending
                     and in_flight < max_in_flight
-                    and self.policy.should_continue(failed)
                     and (not recorded_unsettled or pending[0].index <= last_recorded)
                 ):
+                    if (
+                        not self.policy.should_continue(failed)
+                        or self.policy.is_complete(
+                            succeeded, failed, items_snapshot, decision
+                        )
+                    ) and pending[0].index not in recorded_unsettled:
+                        pending.popleft()
+                        continue
                     submit(pending.popleft())
                     in_flight += 1
                     running += 1

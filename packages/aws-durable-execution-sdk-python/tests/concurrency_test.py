@@ -5576,3 +5576,128 @@ def test_resumed_batch_settles_recorded_terminal_items_before_completing() -> No
     assert result.failure_count == 1
     assert result.completion_reason is CompletionReason.MIN_SUCCESSFUL_REACHED
     assert 3 not in started
+
+
+@pytest.mark.parametrize("tolerance", [None, 0])
+def test_replay_reconciles_recorded_outcomes_after_failure(
+    tolerance: int | None,
+) -> None:
+    """A stop condition must not prevent replay of later terminal records."""
+    statuses = [
+        OperationStatus.FAILED,
+        OperationStatus.SUCCEEDED,
+        OperationStatus.SUCCEEDED,
+        OperationStatus.STARTED,
+        OperationStatus.SUCCEEDED,
+    ]
+    started: list[int] = []
+    failure_applied = threading.Event()
+    original_evaluate = CompletionPolicy.evaluate
+
+    def evaluate_and_signal(
+        self: CompletionPolicy,
+        succeeded: int,
+        failed: int,
+        items: tuple[CompletionItemStatus, ...] = (),
+    ) -> CompletionDecision | None:
+        if failed:
+            failure_applied.set()
+        return original_evaluate(self, succeeded, failed, items)
+
+    class RecordedExecutor(ConcurrentExecutor[Callable[[], str], str]):
+        def _execute_item_in_child_context(
+            self,
+            executor_context: DurableContext,
+            executable: Executable[Callable[[], str]],
+        ) -> str:
+            started.append(executable.index)
+            if executable.index == 0:
+                raise ValueError("recorded failure")
+            if executable.index in (1, 2):
+                assert failure_applied.wait(timeout=5)
+            return "success"
+
+    config = CompletionConfig(tolerated_failure_count=tolerance)
+    executor = RecordedExecutor(
+        executables=[Executable(i, lambda: "unused") for i in range(5)],
+        max_concurrency=3,
+        completion_config=config,
+        sub_type_top="TOP",
+        sub_type_iteration="ITER",
+        name_prefix="test_",
+        serdes=None,
+        operation_id_namespace=_StubNamespace(),
+    )
+    execution_state = Mock()
+    execution_state.get_checkpoint_result.side_effect = lambda op: (
+        CheckpointedResult.create_from_operation(
+            Operation(
+                operation_id=op,
+                operation_type=OperationType.CONTEXT,
+                status=statuses[int(op.split("_")[-1])],
+            )
+        )
+    )
+    context = Mock()
+    context._parent_id = "batch"
+    with patch.object(CompletionPolicy, "evaluate", evaluate_and_signal):
+        result = executor.execute(execution_state, context)
+    assert sorted(started) == [0, 1, 2, 4]
+    assert [item.status for item in result.all] == [
+        BatchItemStatus.FAILED,
+        BatchItemStatus.SUCCEEDED,
+        BatchItemStatus.SUCCEEDED,
+        BatchItemStatus.SUCCEEDED,
+    ]
+    assert result.completion_reason is CompletionReason.FAILURE_TOLERANCE_EXCEEDED
+
+
+def test_replay_keeps_first_custom_completion_decision() -> None:
+    """Later replayed outcomes must not overwrite the original decision."""
+    success_applied = threading.Event()
+
+    def predicate(status: CompletionStatus) -> CompletionDecision:
+        if status.failure_count:
+            return complete_batch(CompletionOutcome.FAILED)
+        if status.success_count:
+            success_applied.set()
+            return complete_batch()
+        return continue_batch()
+
+    class RecordedExecutor(ConcurrentExecutor[Callable[[], str], str]):
+        def _execute_item_in_child_context(
+            self,
+            executor_context: DurableContext,
+            executable: Executable[Callable[[], str]],
+        ) -> str:
+            if executable.index == 1:
+                assert success_applied.wait(timeout=5)
+                raise ValueError("recorded failure")
+            return "success"
+
+    executor = RecordedExecutor(
+        executables=[Executable(i, lambda: "unused") for i in range(2)],
+        max_concurrency=2,
+        completion_config=CompletionConfig(should_complete=predicate),
+        sub_type_top="TOP",
+        sub_type_iteration="ITER",
+        name_prefix="test_",
+        serdes=None,
+        operation_id_namespace=_StubNamespace(),
+    )
+    execution_state = Mock()
+    execution_state.get_checkpoint_result.side_effect = lambda op: (
+        CheckpointedResult.create_from_operation(
+            Operation(
+                operation_id=op,
+                operation_type=OperationType.CONTEXT,
+                status=OperationStatus.SUCCEEDED
+                if op == "op_0"
+                else OperationStatus.FAILED,
+            )
+        )
+    )
+    context = Mock()
+    context._parent_id = "batch"
+    result = executor.execute(execution_state, context)
+    assert result.completion_reason is CompletionReason.CUSTOM_COMPLETION_SUCCEEDED
