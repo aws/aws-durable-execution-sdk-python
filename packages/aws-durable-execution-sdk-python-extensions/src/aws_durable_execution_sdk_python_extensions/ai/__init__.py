@@ -10,8 +10,9 @@ The exports match ``@aws/durable-execution-sdk-js-extras/ai``:
 
 - :func:`decider` returns ``check``, ``classify``, ``label``, and ``score``.
   Each one asks a Strands Decider one typed question in one step.
-- :func:`llm` returns ``ask``, which asks a model on Amazon Bedrock one
-  question in one step and returns its reply as text.
+- :func:`llm` returns ``ask``, which asks a model one question in one step
+  and returns its reply as text. A transport reaches the model. The default
+  is :func:`bedrock_transport`.
 - :func:`agentcore_transport`, :func:`sagemaker_transport`, and
   :func:`lambda_transport` reach a Strands Decider on AWS.
 """
@@ -26,10 +27,13 @@ from aws_durable_execution_sdk_python_extensions.ai.errors import (
 )
 from aws_durable_execution_sdk_python_extensions.ai.llm import (
     DEFAULT_LLM_MODEL_ID,
-    BedrockCallOptions,
     BedrockConfig,
     BedrockGuardrail,
     Llm,
+    LlmReply,
+    LlmRequest,
+    LlmTransport,
+    bedrock_transport,
     llm,
 )
 from aws_durable_execution_sdk_python_extensions.ai.subtypes import AiOperationSubType
@@ -46,7 +50,6 @@ __all__ = [
     "DEFAULT_LLM_MODEL_ID",
     "AiError",
     "AiOperationSubType",
-    "BedrockCallOptions",
     "BedrockConfig",
     "BedrockGuardrail",
     "Decider",
@@ -56,8 +59,12 @@ __all__ = [
     "DeciderTransport",
     "Llm",
     "LlmMaxTokensError",
+    "LlmReply",
+    "LlmRequest",
     "LlmStoppedError",
+    "LlmTransport",
     "agentcore_transport",
+    "bedrock_transport",
     "decider",
     "lambda_transport",
     "llm",
