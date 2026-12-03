@@ -170,7 +170,7 @@ def test_llm_defaults_to_the_bedrock_transport(
     client = FakeBedrock(reply("Paris"))
     created: list[str] = []
 
-    def fake_client(service: str) -> Any:
+    def fake_client(service: str, **_kwargs: Any) -> Any:
         created.append(service)
         return client
 
@@ -430,4 +430,3 @@ def test_only_end_is_complete_from_a_transport(run_ai: Any) -> None:
 
     assert value["error"] == "LlmStoppedError"
     assert value["stop_reason"] == "end_turn"
->>>>>>> upstream/main

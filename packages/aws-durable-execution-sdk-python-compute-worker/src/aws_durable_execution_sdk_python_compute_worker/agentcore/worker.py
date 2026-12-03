@@ -339,7 +339,9 @@ class _JobRunner:
         fields: dict[str, object],
     ) -> None:
         reporter = (
-            CallbackReporter.create(job.callback_id, region, logger=self._logger)
+            CallbackReporter.create(
+                job.callback_id, region, logger=self._logger, feature="agentcore"
+            )
             if self._create_client is None
             else CallbackReporter(
                 job.callback_id, self._create_client(region), logger=self._logger

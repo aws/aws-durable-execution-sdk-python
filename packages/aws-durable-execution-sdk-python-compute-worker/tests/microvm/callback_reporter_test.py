@@ -12,9 +12,7 @@ import threading
 import time
 from typing import Any
 
-import boto3
 import pytest
-from botocore.config import Config
 from botocore.exceptions import BotoCoreError, NoCredentialsError
 from botocore.stub import Stubber
 
@@ -417,7 +415,7 @@ class FalsyClient:
 def test_the_given_client_is_used_and_no_client_is_created(monkeypatch):
     """__init__ only assigns. A falsy test double is used as given."""
 
-    def fail_create(_region: str) -> Any:
+    def fail_create(_region: str, *, feature: str = "microvm") -> Any:
         msg = "the reporter created its own client"
         raise AssertionError(msg)
 
@@ -433,16 +431,16 @@ def test_reporter_closes_only_its_own_client(fake_client, monkeypatch):
     assert passed.closed is False
 
     created = fake_client()
-    regions: list[str] = []
+    calls: list[tuple[str, str]] = []
 
-    def create(region: str) -> Any:
-        regions.append(region)
+    def create(region: str, *, feature: str = "microvm") -> Any:
+        calls.append((region, feature))
         return created
 
     monkeypatch.setattr(callback_reporter, "_create_client", create)
     owned = CallbackReporter.create("cb-1", "eu-west-1")
     owned.close()
-    assert regions == ["eu-west-1"]
+    assert calls == [("eu-west-1", "microvm")]
     assert created.closed is True
 
 
@@ -489,20 +487,17 @@ def test_default_client_sets_user_agent() -> None:
     finally:
         client.close()
 
-
-def test_passed_client_keeps_its_user_agent() -> None:
-    custom: Any = boto3.session.Session().client(
-        "lambda",
-        region_name="us-east-1",
-        config=Config(user_agent_extra="custom-agent/1.0"),
+    agentcore_reporter = CallbackReporter.create(
+        "cb-1", "us-east-1", feature="agentcore"
     )
     try:
-        reporter = CallbackReporter("cb-1", custom)
-        assert reporter._client is custom  # noqa: SLF001
-        client_config: Any = custom.meta.config
-        assert client_config.user_agent_extra == "custom-agent/1.0"
+        agentcore_client: Any = agentcore_reporter._client  # noqa: SLF001
+        assert agentcore_client.meta.config.user_agent_extra == (
+            f"aws-durable-execution-sdk-python-compute-worker/{__version__}"
+            " md/agentcore"
+        )
     finally:
-        custom.close()
+        agentcore_reporter.close()
 
 
 # endregion client

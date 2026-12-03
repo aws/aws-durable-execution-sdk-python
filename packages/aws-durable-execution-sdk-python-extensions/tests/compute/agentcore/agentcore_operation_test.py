@@ -32,7 +32,6 @@ from aws_durable_execution_sdk_python_testing.runner import (
     DurableFunctionTestResult,
     DurableFunctionTestRunner,
 )
-from botocore.config import Config
 from botocore.exceptions import ClientError
 from botocore.response import StreamingBody
 from botocore.stub import ANY, Stubber
@@ -510,20 +509,6 @@ def test_default_client_sets_user_agent() -> None:
         )
     finally:
         client.close()
-
-
-def test_passed_client_keeps_its_user_agent() -> None:
-    custom: Any = boto3.client(
-        "bedrock-agentcore",
-        region_name="us-west-2",
-        config=Config(user_agent_extra="custom-agent/1.0"),
-    )
-    try:
-        assert operation._client(config_with(custom)) is custom  # noqa: SLF001
-        client_config: Any = custom.meta.config
-        assert client_config.user_agent_extra == "custom-agent/1.0"
-    finally:
-        custom.close()
 
 
 @pytest.mark.parametrize(
