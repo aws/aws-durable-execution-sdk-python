@@ -237,6 +237,35 @@ RETRY_AND_PAUSE = StepConfig(retry_strategy=retry_and_pause)
 - Give the function's execution role `lambda:PauseDurableExecution` on its own durable executions. If the function uses a customer managed AWS KMS key, the role also needs `kms:Decrypt` on that key, as the [Lambda pause and resume prerequisites](https://docs.aws.amazon.com/lambda/latest/dg/durable-pause-resume.html#durable-pause-resume-prerequisites) require. If the pause call fails, the SDK logs a warning with the error and the step retries as usual. A missing permission is one possible cause.
 - This feature is experimental. It may change or be removed in a future release.
 
+#### Run code after a pause with `on_pause` (experimental)
+
+After a pause, the invocation ends, so no later step can run. `StepConfig.on_pause` runs your code after the SDK paused the execution. The SDK passes a `StepPauseInfo` with the execution ARN, the step id and name, the failed attempt and its error. This example sends the ARN to an SQS queue. A consumer of the queue later calls `ResumeDurableExecution` with that ARN:
+
+```python
+def send_to_paused_queue(info: StepPauseInfo) -> None:
+    boto3.client("sqs").send_message(
+        QueueUrl=os.environ["PAUSED_QUEUE_URL"],
+        MessageBody=json.dumps({"durableExecutionArn": info.durable_execution_arn}),
+    )
+
+
+RETRY_PAUSE_AND_NOTIFY = StepConfig(
+    retry_strategy=create_retry_strategy(
+        RetryStrategyConfig(max_attempts=20, pause_every=5)
+    ),
+    on_pause=send_to_paused_queue,
+)
+```
+
+- The SDK calls `on_pause` only after the `PauseDurableExecution` call succeeded, and waits for it before the invocation ends. It is not called when the attempt does not pause, when the pause call fails, or when the client cannot pause.
+- `on_pause` is not checkpointed and does not run on replay. So it runs at most once per pause. If the invocation crashes or times out during `on_pause`, its work can be lost. Use the EventBridge `Durable Execution Status Change` event with status `PAUSED` as a backup signal.
+- If `on_pause` raises, the SDK logs a warning and the execution stays paused. The error does not fail the step.
+- A `ResumeDurableExecution` call while the paused invocation still runs can cancel the pause or fail with `ResourceConflictException`. So resume from the queue only when the execution should continue.
+- The time of `on_pause` counts toward the function timeout.
+- Give the execution role permission for what `on_pause` calls, for example `sqs:SendMessage` on the queue.
+- `WaitForCallbackConfig.on_pause` sets `on_pause` for the `wait_for_callback` submitter step.
+- This feature is experimental. It may change or be removed in a future release.
+
 ### Replay rules
 
 The function runs again from the start after each wait, retry, or resume. So:

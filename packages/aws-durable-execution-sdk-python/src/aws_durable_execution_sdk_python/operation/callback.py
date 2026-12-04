@@ -169,6 +169,7 @@ def wait_for_callback_handler(
         StepConfig(
             retry_strategy=config.retry_strategy,
             serdes=config.serdes,
+            on_pause=config.on_pause,
         )
         if config
         else None
