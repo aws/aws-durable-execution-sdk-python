@@ -17,7 +17,9 @@ import boto3
 from botocore.config import Config
 from botocore.exceptions import ClientError, NoCredentialsError
 
-
+from aws_durable_execution_sdk_python_compute_worker._user_agent import (
+    user_agent_extra,
+)
 from aws_durable_execution_sdk_python_compute_worker.microvm.logger import (
     MicrovmWorkerLogger,
     safe_get,
@@ -272,7 +274,7 @@ def _is_uncertain_outcome(error: BaseException) -> bool:
     return status is None or status >= 500
 
 
-def _create_client(region: str) -> LambdaClient:
+def _create_client(region: str, *, feature: str = "microvm") -> LambdaClient:
     # Each reporter gets its own session. boto3's default session is not safe
     # to use from several threads at once, and the worker runs one thread per
     # job.
@@ -284,6 +286,7 @@ def _create_client(region: str) -> LambdaClient:
             read_timeout=COMPLETION_CALL_TIMEOUT_SECONDS,
             retries={"mode": "standard", "max_attempts": 3},
             tcp_keepalive=True,
+            user_agent_extra=user_agent_extra(feature),
         ),
     )
 
@@ -328,6 +331,7 @@ class CallbackReporter:
         region: str,
         *,
         logger: MicrovmWorkerLogger | None = None,
+        feature: str = "microvm",
     ) -> CallbackReporter:
         """Create a reporter with its own client for ``region``.
 
@@ -335,11 +339,24 @@ class CallbackReporter:
         chain resolves the MicroVM's execution role. :meth:`close` closes the
         client.
 
+        Args:
+            callback_id: The callback ID from the job document.
+            region: The Region of the durable function.
+            logger: Receives warnings and errors. Defaults to the package's
+                standard library logger.
+            feature: Feature marker in the default client's user agent,
+                for example ``"microvm"`` or ``"agentcore"``.
+
         Raises:
             botocore.exceptions.BotoCoreError: When boto3 cannot create the
                 client, for example for an unknown ``AWS_PROFILE``.
         """
-        return cls(callback_id, _create_client(region), owns_client=True, logger=logger)
+        return cls(
+            callback_id,
+            _create_client(region, feature=feature),
+            owns_client=True,
+            logger=logger,
+        )
 
     def close(self) -> None:
         """Release the connections of a client that the reporter created."""

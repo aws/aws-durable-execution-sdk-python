@@ -16,6 +16,7 @@ import pytest
 from botocore.exceptions import BotoCoreError, NoCredentialsError
 from botocore.stub import Stubber
 
+from aws_durable_execution_sdk_python_compute_worker.__about__ import __version__
 from aws_durable_execution_sdk_python_compute_worker.microvm import callback_reporter
 from aws_durable_execution_sdk_python_compute_worker.microvm.callback_reporter import (
     CLOSED_CALLBACK_CODE,
@@ -414,7 +415,7 @@ class FalsyClient:
 def test_the_given_client_is_used_and_no_client_is_created(monkeypatch):
     """__init__ only assigns. A falsy test double is used as given."""
 
-    def fail_create(_region: str) -> Any:
+    def fail_create(_region: str, *, feature: str = "microvm") -> Any:
         msg = "the reporter created its own client"
         raise AssertionError(msg)
 
@@ -430,16 +431,16 @@ def test_reporter_closes_only_its_own_client(fake_client, monkeypatch):
     assert passed.closed is False
 
     created = fake_client()
-    regions: list[str] = []
+    calls: list[tuple[str, str]] = []
 
-    def create(region: str) -> Any:
-        regions.append(region)
+    def create(region: str, *, feature: str = "microvm") -> Any:
+        calls.append((region, feature))
         return created
 
     monkeypatch.setattr(callback_reporter, "_create_client", create)
     owned = CallbackReporter.create("cb-1", "eu-west-1")
     owned.close()
-    assert regions == ["eu-west-1"]
+    assert calls == [("eu-west-1", "microvm")]
     assert created.closed is True
 
 
@@ -475,6 +476,28 @@ def test_requests_match_the_lambda_api_model():
         reporter.heartbeat()
         stub.assert_no_pending_responses()
     client.close()
+
+
+def test_default_client_sets_user_agent() -> None:
+    client: Any = callback_reporter._create_client("us-east-1")  # noqa: SLF001
+    try:
+        assert client.meta.config.user_agent_extra == (
+            f"aws-durable-execution-sdk-python-compute-worker/{__version__} md/microvm"
+        )
+    finally:
+        client.close()
+
+    agentcore_reporter = CallbackReporter.create(
+        "cb-1", "us-east-1", feature="agentcore"
+    )
+    try:
+        agentcore_client: Any = agentcore_reporter._client  # noqa: SLF001
+        assert agentcore_client.meta.config.user_agent_extra == (
+            f"aws-durable-execution-sdk-python-compute-worker/{__version__}"
+            " md/agentcore"
+        )
+    finally:
+        agentcore_reporter.close()
 
 
 # endregion client

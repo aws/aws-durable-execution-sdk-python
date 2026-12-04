@@ -632,10 +632,16 @@ def test_creates_its_own_reporter_without_create_client(
     fake_client: Any, logger: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     client = fake_client()
-    regions: list[str] = []
+    calls: list[tuple[str, str]] = []
 
-    def create(callback_id: str, region: str, *, logger: Any = None) -> Any:
-        regions.append(region)
+    def create(
+        callback_id: str,
+        region: str,
+        *,
+        logger: Any = None,
+        feature: str = "microvm",
+    ) -> Any:
+        calls.append((region, feature))
         return CallbackReporter(callback_id, client, logger=logger)
 
     monkeypatch.setattr(worker_module.CallbackReporter, "create", create)
@@ -651,7 +657,7 @@ def test_creates_its_own_reporter_without_create_client(
     finally:
         worker.close()
 
-    assert regions == ["us-west-2"]
+    assert calls == [("us-west-2", "agentcore")]
     assert client.names() == ["success"]
 
 

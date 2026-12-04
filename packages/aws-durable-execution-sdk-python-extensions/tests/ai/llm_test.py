@@ -13,6 +13,7 @@ from aws_durable_execution_sdk_python.config import Duration
 from aws_durable_execution_sdk_python.retries import RetryDecision
 from botocore.stub import Stubber
 
+from aws_durable_execution_sdk_python_extensions.__about__ import __version__
 from aws_durable_execution_sdk_python_extensions.ai import (
     DEFAULT_LLM_MODEL_ID,
     BedrockConfig,
@@ -169,7 +170,7 @@ def test_llm_defaults_to_the_bedrock_transport(
     client = FakeBedrock(reply("Paris"))
     created: list[str] = []
 
-    def fake_client(service: str) -> Any:
+    def fake_client(service: str, **_kwargs: Any) -> Any:
         created.append(service)
         return client
 
@@ -284,6 +285,37 @@ def test_a_replay_returns_the_checkpointed_reply_without_calling_the_model(
 
     assert value == {"result": "A short summary."}
     assert len(client.calls) == 1
+
+
+def test_default_client_sets_user_agent(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
+    original: Any = boto3.client
+    created: list[Any] = []
+    stubbers: list[Stubber] = []
+
+    def spy_client(service: str, **kwargs: Any) -> Any:
+        client = original(service, **kwargs)
+        stubber = Stubber(client)
+        stubber.add_response("converse", reply("ok"))
+        stubber.activate()
+        created.append(client)
+        stubbers.append(stubber)
+        return client
+
+    monkeypatch.setattr(boto3, "client", spy_client)
+    send = bedrock_transport()
+    request = LlmRequest(system="s", prompt="Question: Q?", max_tokens=8)
+    try:
+        assert send(request) == LlmReply(text="ok", stop_reason="end")
+        [client] = created
+        assert client.meta.config.user_agent_extra == (
+            f"aws-durable-execution-sdk-python-extensions/{__version__} md/ai"
+        )
+    finally:
+        for stubber in stubbers:
+            stubber.deactivate()
+        for client in created:
+            client.close()
 
 
 class FakeTransport:
