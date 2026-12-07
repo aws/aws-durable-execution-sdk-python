@@ -225,7 +225,14 @@ When the error escapes the handler, the execution's error type is the class's fu
 A step retry costs one durable operation and one more Lambda invocation. Most failures here are short, so the steps retry in two tiers:
 
 1. **Inside one step attempt.** The boto3 client retries throttling and server errors of `RunMicrovm`, `CreateMicrovmAuthToken`, and `TerminateMicrovm`. The request step retries the POST itself: connection errors, timeouts, 429, and 5xx, with a delay from 250 milliseconds to 4 seconds. It retries one 401 or 403 with a new auth token. The endpoint answers this way until the MicroVM's `run` hook returns. This tier ends after `retry_window`, or 10 seconds before the invocation times out, whichever comes first.
-2. **The step retry strategy.** When the first tier gives up, the step retries after a longer delay, outside the invocation. `default_microvm_retry_strategy` is the default, unless the config sets `retry_strategy`. It retries throttling, server errors, connection failures, timeouts, and the end of the first tier, for at most 5 attempts, with a delay of 2, 4, 8, and 16 seconds. Every other error, such as `ValidationException`, `AccessDeniedException`, or `InsufficientCapacityException`, fails the step at once.
+2. **The step retry strategy.** When the first tier gives up, the step retries after a longer delay, outside the invocation. `default_microvm_retry_strategy` is the default, unless the config sets `retry_strategy`. It retries for at most 5 attempts, with a delay of 2, 4, 8, and 16 seconds. It retries these errors:
+
+- A service error whose code is `ThrottlingException`, `TooManyRequestsException`, `InternalServerException`, `ServiceException`, `ServiceUnavailableException`, `ConflictException` (another transition of the same MicroVM is in progress), `RequestTimeout`, `RequestTimeoutException`, or `PriorRequestNotComplete`.
+- A service error with HTTP status 429, or 500 and above, except `InsufficientCapacityException`.
+- A connection failure or a timeout, including botocore's connection and HTTP client errors.
+- `MicrovmEndpointUnavailableError` and `MicrovmRequestUnauthorizedError` from the request step.
+
+Every other error, such as `ValidationException`, `AccessDeniedException`, or `InsufficientCapacityException`, fails the step at once.
 
 A route that answers another 4xx status fails the operation without a retry, with `MicrovmDeliveryError`. So does a redirect, 3xx. The operation does not follow redirects. The execution history stores the error message. A query in the `Location` can hold a secret. So the message names the path, and the status of a 3xx answer. It omits the `Location`, and the URL that a followed redirect reached. Set the path that the route serves, for example with its trailing slash. The JavaScript operation also fails every 3xx at once, with `MicrovmDeliveryError`.
 
@@ -498,7 +505,7 @@ Every job over HTTP, of a session or of `microvm`, checks the MicroVM state afte
 
 ### Session permissions
 
-A session needs the permissions of `microvm` with HTTP delivery: `lambda:RunMicrovm`, `lambda:TerminateMicrovm`, `lambda:CreateMicrovmAuthToken`, `lambda:PassNetworkConnector`, and `iam:PassRole`. Suspending adds the permissions listed above: `lambda:SuspendMicrovm` in the function's role for `suspend_after`, and in the MicroVM's role for `auto_suspend_on_idle`. Grant `lambda:GetMicrovm` to every session's function role, as for `microvm` with HTTP delivery. The role does not need `lambda:ResumeMicrovm`. `lambda:GetMicrovm` is required. Without it, a job whose request gets an HTTP 502 with `x-aws-proxy-error: MICROVM_CONNECT_FAILED`, or no answer, fails at once, with a message that names `lambda:GetMicrovm`. The check runs after any such answer, at most once per 2 seconds.
+A session needs the [permissions](#permissions) of `microvm` with HTTP delivery, including `lambda:GetMicrovm`, and the `lambda:SuspendMicrovm` grants listed there when it suspends. It does not need `lambda:ResumeMicrovm`.
 
 ### Subtypes
 

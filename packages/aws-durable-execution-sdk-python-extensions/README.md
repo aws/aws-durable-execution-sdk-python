@@ -154,7 +154,7 @@ The [AI operations guide](https://github.com/aws/aws-durable-execution-sdk-pytho
 - Keep inputs and results JSON-serializable. Keep them the same on every replay.
 - Set a heartbeat timeout when the MicroVM or agent worker can stop reporting. Use at least 30 seconds for AgentCore jobs.
 - Leave time for the delivery call. MicroVM HTTP delivery and AgentCore request and stop calls need at least 11 seconds left in the invocation when their step starts.
-- Use the typed errors from the same module. `MicrovmError`, `AgentcoreError`, and `AiError` keep their classes on replay when the call raises directly in the context that made it. The guides explain when an error that crosses a child context becomes `ChildContextError`.
+- Use the typed errors from the same module. `MicrovmError`, `AgentcoreError`, and `AiError` keep their classes on replay when the call raises directly in the context that made it. The guides explain when an error that crosses a child context becomes `ChildContextError`. When such an error ends the execution, its error type is the fully-qualified class name, while the JavaScript SDK reports the short name. So a `Catch` rule or a metric filter that serves both SDKs must match both forms. See the [MicroVM errors](https://github.com/aws/aws-durable-execution-sdk-python/blob/main/packages/aws-durable-execution-sdk-python-extensions/docs/microvm.md#errors).
 
 ## Documentation and examples
 
