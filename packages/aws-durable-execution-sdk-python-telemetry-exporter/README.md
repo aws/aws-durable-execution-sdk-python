@@ -68,6 +68,7 @@ the Lambda runtime's boto3 otherwise; none adds a required dependency.
 | `AuroraExporter` | Aurora MySQL/PostgreSQL row (Data API) | Yes (upsert) | full record as JSON column | 1 MB |
 | `RedshiftExporter` | Redshift row (Data API) | Yes (MERGE) | full record as SUPER column | 1 MB |
 | `OpenSearchExporter` | OpenSearch document | Yes (`_id`) | `operations` | 10 MB |
+| `ElasticExporter` | Elastic document | Yes (`_id`) | `operations` | 10 MB |
 | `FirehoseExporter` | Firehose delivery stream | N/A | `operations_format` | 1 MB |
 | `EventBridgeExporter` | EventBridge event | N/A | `operations_format` | 256 KB |
 | `SQSExporter` | SQS message | N/A | `operations_format` | 256 KB |
@@ -180,6 +181,30 @@ credentials via botocore; `auth="basic"` uses `username`/`password`. IAM:
 
 ```python
 OpenSearchExporter(endpoint="https://my-domain.us-east-1.es.amazonaws.com", region="us-east-1")
+```
+
+### ElasticExporter
+
+`PUT {endpoint}/{index_name}/_doc/{executionArn}` (default index
+`durable-execution-telemetry`), so a later export for the same execution
+overwrites the document. `index_name` must be a regular index or alias, not a
+data stream, because data streams do not support updating an existing document
+by id. The API key requires `write` on the index (or `create` plus `index`),
+plus `auto_configure`/`create_index` if the index is created on first write.
+Works with Elastic Cloud Hosted, Elastic Cloud Serverless, and self-managed
+Elasticsearch. `auth="apiKey"` (default) sends
+`Authorization: ApiKey <api_key>`, where `api_key` is the base64-encoded
+`id:api_key` value (the `encoded` field returned by `POST /_security/api_key`).
+`auth="basic"` uses `username`/`password`. The exporter does not create
+indices, templates, or lifecycle policies, and does not retry.
+
+On dynamic mapping, `executionArn` is indexed as `text` with a `.keyword`
+subfield, so exact-match queries and aggregations use `executionArn.keyword`.
+For a stable mapping, create an index template mapping `executionArn` as
+`keyword` before the first export.
+
+```python
+ElasticExporter(endpoint="https://my-deployment.es.us-east-1.aws.elastic.cloud", api_key="<encoded>")
 ```
 
 ### FirehoseExporter
