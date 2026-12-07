@@ -332,7 +332,7 @@ A missing `StopRuntimeSession` permission does not fail the operation. The opera
 ## Best practices
 
 1. Set `heartbeat_timeout` on every job. Use at least 30 seconds so it covers request retries and a cold session start.
-2. Leave at least 11 seconds in the invocation when each request or stop step starts. Set the function timeout to 11 seconds plus the time of the work before those steps.
+2. Leave at least 11 seconds in the invocation when each request or stop step starts. Set the function timeout to 11 seconds plus the time of the work before those steps. On a compute other than Lambda, or in a test, the steps read the time left from `context.lambda_context`, as the [MicroVM function timeout rules](microvm.md#function-timeout) describe.
 3. Set each job's `timeout` within the runtime's `maxLifetime`.
 4. Invoke the durable function through a published version or an alias, not `$LATEST`. Every replay then uses the same code and environment.
 5. Keep job input and handler results JSON-serializable and the same on every replay.

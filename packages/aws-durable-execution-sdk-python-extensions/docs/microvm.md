@@ -529,6 +529,9 @@ The MicroVM operations handle the network, the service, and the worker lifecycle
 ### Function timeout
 
 1. Set the function timeout so that each request step starts with at least 11 seconds left in the invocation. With less time left, the step attempt fails at once. A function timeout under 11 seconds fails every attempt. So every job over HTTP fails with `MicrovmDeliveryError`, and its message says to raise the function timeout. Every session job goes over HTTP. [Defaults and limits](#defaults-and-limits) explains the 11 seconds and gives the recommended timeout.
+2. On a compute other than Lambda, or in a test, give the durable context a `lambda_context` whose `get_remaining_time_in_millis()` returns the time left, or no `lambda_context` at all. The operations read the remaining time from `context.lambda_context`.
+   - Without a `lambda_context`, the request step assumes no deadline. It keeps no 10-second reserve, and only `retry_window` limits the first retry tier.
+   - A `get_remaining_time_in_millis()` that raises fails the step attempt with its error. The AgentCore request and stop steps read the time the same way.
 
 ### Job inputs
 
@@ -596,4 +599,4 @@ The MicroVM operations handle the network, the service, and the worker lifecycle
 ### Permissions and monitoring
 
 1. Give the function's execution role every permission in [Permissions](#permissions), including `lambda:TerminateMicrovm`. Without it, every operation still returns its result, and every MicroVM runs, and is billed, until its maximum duration.
-2. Create an alarm on the log line that starts with `MicroVM "<name>": terminate failed for <id>`, for example with a CloudWatch Logs metric filter that matches `terminate failed for`. A failed terminate does not fail the operation. The operation logs this error instead. The MicroVM then keeps running, and is billed, until its maximum duration: the operation timeout plus 5 minutes, at most 8 hours. This line is the only sign. See [What it does](#what-it-does).
+2. Create an alarm on the log line that starts with `MicroVM "<name>": terminate failed for <id>`, for example with a CloudWatch Logs metric filter that matches `terminate failed for`. A failed terminate does not fail the operation. The operation logs this error instead. The MicroVM then keeps running, and is billed, until its maximum duration: the operation timeout plus 5 minutes, at most 8 hours. This line is the only sign. In the cases that [What it does](#what-it-does) lists, the terminate step never runs, and no log line appears. So the alarm does not cover a MicroVM that those cases leave running.
