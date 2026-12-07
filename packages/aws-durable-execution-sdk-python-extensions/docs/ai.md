@@ -32,7 +32,7 @@ The first argument of each call is the context that the call runs in. Inside a c
 
 | Argument | Default | Meaning |
 |---|---|---|
-| `endpoint` | `STRANDS_DECIDER_ENDPOINT` when neither `endpoint` nor `transport` is set | Full URL of the model's `POST /v1/systemone` route. It must not contain a user name or password. |
+| `endpoint` | `STRANDS_DECIDER_ENDPOINT` when neither `endpoint` nor `transport` is set | Full URL of the model's `POST /v1/systemone` route. It must be an absolute `http:` or `https:` URL with a host name, and must not contain a user name or password. `decider()` raises `TypeError` for any other value. |
 | `headers` | `None` | Extra HTTP headers for `endpoint`, such as authorization. They are not used with `transport`. |
 | `transport` | `None` | Callable that sends one request. It replaces `endpoint` and `headers`. Use an AWS transport or your own callable. |
 | `model` | `"strands-decider-latest"` | Value of the request's `model` field. |
@@ -247,7 +247,7 @@ The operations do not check their arguments before the step. The step sends them
 
 ## Errors and retries
 
-Every error class extends `AiError`, which extends the SDK's `DurableOperationError`. The call raises the class that the step's last attempt raised, on the first run and on replay. Its `status` or `stop_reason` is stored in the error's `data`, so it survives replay. A step that fails with any other error, such as an AWS access-denied error, raises the SDK's `StepError`.
+Every error class extends `AiError`, which extends the SDK's `DurableOperationError`. The call raises the class that the step's last attempt raised, on the first run and on replay. Its `status` or `stop_reason` is stored in the error's `data`, so it survives replay. A step that fails with any other error, such as an AWS access-denied error, raises the SDK's `StepError`. A call inside your own child context, or inside a `map` or `parallel` item, reaches the code around that context as the SDK's `ChildContextError`. Its `__cause__` is the AI error, so `except AiError` outside that context does not catch it.
 
 | Error | When |
 |---|---|
