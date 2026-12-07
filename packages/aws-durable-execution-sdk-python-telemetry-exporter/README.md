@@ -198,6 +198,11 @@ Elasticsearch. `auth="apiKey"` (default) sends
 `auth="basic"` uses `username`/`password`. The exporter does not create
 indices, templates, or lifecycle policies, and does not retry.
 
+On dynamic mapping, `executionArn` is indexed as `text` with a `.keyword`
+subfield, so exact-match queries and aggregations use `executionArn.keyword`.
+For a stable mapping, create an index template mapping `executionArn` as
+`keyword` before the first export.
+
 ```python
 ElasticExporter(endpoint="https://my-deployment.es.us-east-1.aws.elastic.cloud", api_key="<encoded>")
 ```
