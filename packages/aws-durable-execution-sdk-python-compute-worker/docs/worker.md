@@ -96,7 +96,7 @@ The worker creates a `lambda-microvms` client for each suspend, and closes it af
 
 The durable function suspends a session's MicroVM after a job. `vm.invoke` with `suspend_after=True` calls `SuspendMicrovm` itself, from the durable function, after the job's result arrives. The job request carries no field for it, and the worker does nothing for it.
 
-So the MicroVM's execution role needs no `lambda:SuspendMicrovm` for this case. The durable function's role needs it. See the [extensions README](../../aws-durable-execution-sdk-python-extensions/docs/microvm.md#suspending-after-a-job).
+So the MicroVM's execution role needs no `lambda:SuspendMicrovm` for this case. The durable function's role needs it. See [Suspending after a job](../../aws-durable-execution-sdk-python-extensions/docs/microvm.md#suspending-after-a-job) in the extensions MicroVM guide.
 
 Enable the `suspend` and `resume` hooks in the image. The worker answers the `suspend` hook, refuses jobs while the MicroVM freezes, and accepts them again on the `resume` hook. Without the `resume` hook, the worker refuses the next job with HTTP 503 until 30 seconds after the `suspend` hook. The next job's heartbeat timeout counts that time.
 

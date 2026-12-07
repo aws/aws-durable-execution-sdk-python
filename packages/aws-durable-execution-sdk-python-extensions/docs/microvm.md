@@ -1,7 +1,8 @@
 # MicroVM operations: reference
 
-This file describes in detail what `microvm` and `microvm_session` do.
-The [README](../README.md) shows how to use them.
+> **Experimental.** Every API in this module is experimental. It can change or be removed in any release.
+
+This file describes in detail what `microvm` and `microvm_session` in `aws_durable_execution_sdk_python_extensions.compute.microvm` do. For a quick start, see the [MicroVM section of the package README](../README.md#microvm-quick-start).
 
 ## `microvm`: run a job in an AWS Lambda MicroVM
 
@@ -31,6 +32,88 @@ def handler(event: dict, context: DurableContext) -> dict:
 The first argument is the context that the call runs in. Inside a child context or a `map` item, pass that context, so the operation's steps belong to it. `job_input` and `config` are keyword-only. A job can be a string, and so is the name. So positional arguments in the wrong order would pass validation and run the wrong job.
 
 The code in the MicroVM receives the job and reports its result. The worker package [`aws-durable-execution-sdk-python-compute-worker`](../../aws-durable-execution-sdk-python-compute-worker) does this, and so does the JavaScript worker. The job document is the same in every SDK language.
+
+### Which operation to use
+
+- One job: use `microvm`.
+- Several jobs that share one MicroVM's files and processes: use `microvm_session` (below).
+
+### Configuration
+
+The calls have these shapes. The arguments after `name` are keyword-only:
+
+```python
+microvm(context, name, *, job_input, config: MicrovmConfig)
+microvm_session(context, name, *, config: MicrovmSessionConfig, handler)
+vm.invoke(context, name, *, job_input, options: MicrovmInvokeOptions)
+```
+
+Every config class is a frozen dataclass with keyword-only fields.
+
+#### Shared fields
+
+`MicrovmBaseConfig` is the common part of `MicrovmConfig` and `MicrovmSessionConfig`:
+
+| Field | Required | Default | Meaning |
+|---|---|---|---|
+| `image_identifier` | Yes | None | ARN or ID of the MicroVM image. The image must enable the `run` and `ready` hooks. |
+| `execution_role_arn` | Yes | None | IAM role that the MicroVM assumes. It must be able to complete durable callbacks. |
+| `image_version` | No | The latest active version | Image version to run. |
+| `ingress_network_connectors` | No | `NO_INGRESS` for `run` hook delivery, `ALL_INGRESS` for HTTP delivery and sessions | Ingress network connector ARNs, as a tuple. An empty tuple sends no connector. Custom connectors must allow ingress for every job that can use HTTP delivery. |
+| `egress_network_connectors` | No | `INTERNET_EGRESS` | Egress network connector ARNs, as a tuple. The MicroVM needs a route to the Lambda callback APIs. An empty tuple sends no connector. |
+| `logging` | No | The service default | The `logging` member of `RunMicrovm`. |
+| `retry_strategy` | No | `default_microvm_retry_strategy` | Retry strategy for launch, request, and terminate steps. The default allows 5 attempts. |
+| `opener` | No | An opener that ignores proxy settings and follows no redirect | `urllib.request.OpenerDirector` for HTTP delivery. Pass one with a `ProxyHandler` when the MicroVM endpoint is reachable only through a proxy. |
+| `client` | No | One boto3 `lambda-microvms` client per Region | Client for the Lambda MicroVMs API. The default has a 5-second connect timeout, a 30-second read timeout, and 3 attempts in botocore's standard retry mode. The Region comes from the durable execution ARN. |
+
+#### `MicrovmConfig`
+
+`microvm` takes the shared fields plus:
+
+| Field | Required | Default | Meaning |
+|---|---|---|---|
+| `timeout` | Yes | None | Longest time to wait for the result, from 1 second to 8 hours. |
+| `heartbeat_timeout` | No | `None`, no heartbeat timeout | Longest time between heartbeats. The first period starts before launch, so it must cover launch, retries, boot, and delivery. |
+| `request` | No | `None`, automatic delivery | HTTP delivery settings. The operation selects `run` hook or HTTP delivery from the input size and `request.path`. |
+
+`request` is a `MicrovmRequestConfig`:
+
+| Field | Default | Meaning |
+|---|---|---|
+| `path` | `None`, which sends to `DEFAULT_MICROVM_JOB_PATH` | Route path. Setting it selects HTTP delivery for every input size. The path must start with `/` and have no `.` or `..` segment. |
+| `port` | `None`, which uses `DEFAULT_MICROVM_PORT` (8080) | Port of the route in the MicroVM, from 1 to 65535. For `microvm`, it applies only to HTTP delivery. |
+| `retry_window` | `None`, which means 60 seconds | How long the request step retries inside one attempt, from 1 second to 10 minutes. |
+
+#### `MicrovmSessionConfig`
+
+`microvm_session` takes the shared fields plus:
+
+| Field | Required | Default | Meaning |
+|---|---|---|---|
+| `timeout` | Yes | None | Lifetime of the session's MicroVM, from 1 second to 8 hours. It does not limit the handler or its jobs. The service ends the MicroVM at this timeout plus 5 minutes, at most 8 hours. |
+| `idle_policy` | No | `None` | The `idlePolicy` member of `RunMicrovm`. A session that suspends needs all three members and `"autoResumeEnabled": True`. |
+| `auto_suspend_on_idle` | No | `False` | Whether the worker suspends the MicroVM after no job has run for `auto_suspend_idle_time`. |
+| `auto_suspend_idle_time` | No | `None`, which means 60 seconds, or the session `timeout` when shorter | Idle time before the worker suspends. It must be at least 10 seconds and at most the session `timeout`. Set it only when `auto_suspend_on_idle` is `True`. |
+
+#### `MicrovmInvokeOptions`
+
+Each `vm.invoke` takes the `MicrovmRequestConfig` fields plus:
+
+| Field | Required | Default | Meaning |
+|---|---|---|---|
+| `timeout` | Yes | None | Longest time to wait for this job, at most 8 hours. It starts before delivery and includes a resume. |
+| `heartbeat_timeout` | No | `None`, no heartbeat timeout | Longest time between heartbeats for this job. Set it on every job. |
+| `suspend_after` | No | `False` | Whether the durable function suspends the MicroVM after this job's result arrives. Use it only on the job before a long wait. |
+
+The session handle also exposes `microvm_id`, the ID of the session's MicroVM.
+
+### Examples
+
+- [Run one job](../../aws-durable-execution-sdk-python-examples/src/microvm/microvm_run_job.py).
+- [Run several jobs in one session](../../aws-durable-execution-sdk-python-examples/src/microvm/microvm_session.py).
+- [Suspend when idle](../../aws-durable-execution-sdk-python-examples/src/microvm/microvm_session_suspend.py).
+- [Suspend after one job and resume for a later job](../../aws-durable-execution-sdk-python-examples/src/microvm/microvm_session_suspend_after.py).
+- [The MicroVM image](../../aws-durable-execution-sdk-python-examples/microvm-image/app.py) that the examples run.
 
 ### How the job reaches the MicroVM
 
@@ -98,7 +181,7 @@ Every MicroVM failure is a `MicrovmError`. Catch the base class for all of them,
 | `MicrovmLaunchError` | `RunMicrovm` failed after all retries, or the launch request was not valid, for example with an empty `image_identifier` or `execution_role_arn`. A MicroVM can still run the job. The list below the table says when. |
 | `MicrovmDeliveryError` | HTTP delivery failed after all retries, or the route answered a 4xx status such as 404, or a redirect, or GetMicrovm was denied (the message names the permission). A job after a suspend fails this way after its retries when the session's `idle_policy` does not set `autoResumeEnabled`. |
 | `MicrovmNotRunningError` | A `MicrovmDeliveryError`: the MicroVM is terminating, terminated, or removed. It is not retried. Any job over HTTP, from `microvm` or a session, reports it after an HTTP 502 with `x-aws-proxy-error: MICROVM_CONNECT_FAILED` or a request without an answer: the request step then calls `GetMicrovm` after each such answer, at most once per 2 seconds. The endpoint of a terminated MicroVM answers that 502, measured in us-east-1. The message names the state, the `stateReason`, and the `GetMicrovm` request ID. Any job over HTTP also reports it when `CreateMicrovmAuthToken` reports the MicroVM removed. A job in the `run` hook has no request step, so a MicroVM that ends before the job runs fails it with `MicrovmTimeoutError`. See [The state check](#the-state-check). |
-| `MicrovmJobFailedError` | The job handler in the MicroVM failed, or the MicroVM sent a result that is not valid JSON. The message includes the error type that the MicroVM reported. |
+| `MicrovmJobFailedError` | The job handler in the MicroVM failed, or the MicroVM sent a result that is not valid JSON. The message includes the error type that the MicroVM reported when that type is not `Error`. |
 | `MicrovmTimeoutError` | No result arrived within `timeout`, or no heartbeat within `heartbeat_timeout`. A MicroVM that crashed ends this way. |
 
 After `MicrovmLaunchError`, the delivery decides whether a MicroVM runs the job:
