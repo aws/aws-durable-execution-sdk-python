@@ -110,7 +110,7 @@ The request and stop steps retry in two tiers:
 - A service error whose code is `ThrottlingException`, `InternalServerException`, `RetryableConflictException`, `RequestTimeout`, `RequestTimeoutException`, or `PriorRequestNotComplete`.
 - A service error with HTTP status 429, or 500 and above.
 - A connection failure or a timeout, including botocore's connection and HTTP client errors.
-- `MicrovmEndpointUnavailableError`, which the step raises when the invocation has too little time left.
+- `MicrovmEndpointUnavailableError`, which the step raises when the invocation has too little time left. A custom strategy imports it from `aws_durable_execution_sdk_python_extensions.compute.microvm`.
 
 Every other error fails the step at once. `retry_strategy` replaces the default.
 
@@ -118,7 +118,7 @@ Both API calls stop 10 seconds before the Lambda invocation times out. A later a
 
 `InvokeAgentRuntime` has no idempotency token. A retried request step can deliver the same job again. The worker remembers the last 1,000 callback IDs in its process, so it does not run a repeated job. It forgets the oldest ID when a newer job arrives after that. A new process does not know any earlier IDs. So a repeated delivery can run the job again after at least 1,000 newer jobs, or after the worker or runtime instance is replaced. So make job side effects safe to repeat.
 
-The agent must answer `{"accepted": true}` at once and run the job in the background. Any other answer raises `AgentcoreNotAcceptedError` in the request step. The default strategy does not retry it, so the operation fails with `AgentcoreDeliveryError`. The step reads at most 64 KiB of the answer.
+The agent must answer `{"accepted": true}` at once and run the job in the background. Any other answer raises `AgentcoreNotAcceptedError` in the request step. Only a step `retry_strategy` sees it, and a custom strategy imports it from `compute.agentcore`. It is not an `AgentcoreError`. The default strategy does not retry it, so the caller gets `AgentcoreDeliveryError`. The step reads at most 64 KiB of the answer.
 
 ### Heartbeat and instance lifetime
 
@@ -295,7 +295,7 @@ except AgentcoreError:
 The error classes are restored from checkpoints on replay. These errors are raised before any durable operation starts:
 
 - For `agentcore`: `ValidationError` for an empty name, a timeout or heartbeat timeout under 1 second, or no Region; `TypeError` for an input that is not JSON-serializable; `ValueError` for an input over `MAX_JOB_INPUT_BYTES`.
-- For `agentcore_session`: `ValidationError` for an empty name. The session checks nothing else before it starts. Each `session.invoke` checks its own name, timeouts, input, and Region, and raises inside the handler before its job's durable operations start.
+- For `agentcore_session`: `ValidationError` for an empty name. The session checks nothing else before it starts. Each `session.invoke` checks its own name, timeouts, input, and Region, and raises inside the handler before its job's durable operations start. A first argument that is not a durable context, such as a job name passed first, raises `AttributeError`.
 
 The operation does not check `agent_runtime_arn` or `qualifier`. boto3 and the service reject a value that is not valid. The request step then fails, and the operation raises `AgentcoreDeliveryError`.
 
