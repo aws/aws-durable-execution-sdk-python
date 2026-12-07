@@ -233,7 +233,7 @@ Inside the request step, a custom `retry_strategy` sees these errors. When the s
 
 | Error | Import from | When | Default strategy |
 |---|---|---|---|
-| `MicrovmRequestRejectedError` | `compute.microvm` | The route answered a 4xx status other than 401 or 403, or a redirect. | Not retried |
+| `MicrovmRequestRejectedError` | `compute.microvm` | The route answered a 4xx status other than 401, 403, or 429, or a redirect. | Not retried |
 | `MicrovmRequestUnauthorizedError` | `compute.microvm` | The route answered 401 or 403 after a new auth token. | Retried |
 | `MicrovmEndpointUnavailableError` | `compute.microvm` | The first retry tier ended without an accepted request, or the invocation had too little time left. | Retried |
 | `MicrovmStateError` | `compute.microvm.lifecycle` | The MicroVM is terminating, terminated, or removed. See [The state check](#the-state-check). | Not retried |
