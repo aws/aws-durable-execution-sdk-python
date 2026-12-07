@@ -292,7 +292,9 @@ except AgentcoreError:
     ...  # Delivery failed.
 ```
 
-The error classes are restored from checkpoints on replay. These errors are raised before any durable operation starts:
+The error classes are restored from checkpoints on replay. An `agentcore` call inside your own child context, or inside a `map` or `parallel` item, reaches the code around that context as the SDK's `ChildContextError`. Its `__cause__` is the AgentCore error, so check `isinstance(error.__cause__, AgentcoreTimeoutError)` there.
+
+These errors are raised before any durable operation starts:
 
 - For `agentcore`: `ValidationError` for an empty name, a timeout or heartbeat timeout under 1 second, or no Region; `TypeError` for an input that is not JSON-serializable; `ValueError` for an input over `MAX_JOB_INPUT_BYTES`.
 - For `agentcore_session`: `ValidationError` for an empty name. The session checks nothing else before it starts. Each `session.invoke` checks its own name, timeouts, input, and Region, and raises inside the handler before its job's durable operations start. A first argument that is not a durable context, such as a job name passed first, raises `AttributeError`.

@@ -139,7 +139,7 @@ Every host takes the same request, so only the way the call is sent changes. Pas
 | Any server, such as `strands-decider serve` | `endpoint="https://.../v1/systemone"` | none, plain HTTP | none |
 | Amazon SageMaker real-time endpoint | `transport=sagemaker_transport(endpoint_name)` | `InvokeEndpoint` | `sagemaker:InvokeEndpoint` on the endpoint |
 | AWS Lambda function | `transport=lambda_transport(function_name, qualifier=...)` | `Invoke`, with the request as the event | `lambda:InvokeFunction` on the function |
-| Amazon Bedrock AgentCore Runtime | `transport=agentcore_transport(runtime_arn)` | `InvokeAgentRuntime` | `bedrock-agentcore:InvokeAgentRuntime` on the runtime |
+| Amazon Bedrock AgentCore Runtime | `transport=agentcore_transport(runtime_arn)` | `InvokeAgentRuntime` | `bedrock-agentcore:InvokeAgentRuntime` on the runtime ARN and on `<runtime ARN>/runtime-endpoint/*`, or on the endpoint that `qualifier` names |
 | Anything else | `transport=your_callable` | yours | yours |
 
 The [Strands Decider repository](https://github.com/strands-labs/strands-decider/tree/main/deploy) has CDK stacks that deploy the model to SageMaker and to Lambda.
@@ -177,6 +177,10 @@ on_a_server = decider(
 ## `llm()`
 
 `llm()` sends each request through a transport. The default is `bedrock_transport()`.
+
+| Operation | Returns |
+|---|---|
+| `ask(context, question, input=None, *, name=None, max_tokens=None)` | The model's reply as a `str`. `input` is optional, so `model.ask(context, "question")` works. |
 
 ```python
 from aws_durable_execution_sdk_python_extensions.ai import BedrockConfig, bedrock_transport, llm
