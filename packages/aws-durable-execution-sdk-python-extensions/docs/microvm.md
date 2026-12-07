@@ -93,7 +93,7 @@ Every config class is a frozen dataclass with keyword-only fields.
 | `timeout` | Yes | None | Lifetime of the session's MicroVM, from 1 second to 8 hours. It does not limit the handler or its jobs. The service ends the MicroVM at this timeout plus 5 minutes, at most 8 hours. |
 | `idle_policy` | No | `None` | The `idlePolicy` member of `RunMicrovm`. A session that suspends needs all three members and `"autoResumeEnabled": True`. |
 | `auto_suspend_on_idle` | No | `False` | Whether the worker suspends the MicroVM after no job has run for `auto_suspend_idle_time`. |
-| `auto_suspend_idle_time` | No | `None`, which means `DEFAULT_AUTO_SUSPEND_IDLE_SECONDS` (60 seconds), or the session `timeout` when shorter | Idle time before the worker suspends. It must be at least 10 seconds and at most the session `timeout`. Set it only when `auto_suspend_on_idle` is `True`. |
+| `auto_suspend_idle_time` | No | `None`, which means `DEFAULT_AUTO_SUSPEND_IDLE_SECONDS` (60 seconds), or the session `timeout` when shorter. A session whose `timeout` is under 10 seconds then does not suspend. | Idle time before the worker suspends. It must be at least 10 seconds and at most the session `timeout`. Set it only when `auto_suspend_on_idle` is `True`. |
 
 #### `MicrovmInvokeOptions`
 
