@@ -242,17 +242,17 @@ Parallel `session.invoke` calls reach the same instance at the same time. The wo
 
 ## Operation subtypes
 
-`AgentcoreOperationSubType` records the operation kind in execution history. The values match the JavaScript SDK:
+`AgentcoreOperationSubType`, a `StrEnum` exported from `compute.agentcore`, records the operation kind in execution history. The values match the JavaScript SDK:
 
-| Value | Operation |
-|---|---|
-| `Agentcore` | Child context of `agentcore`. |
-| `AgentcoreSession` | Child context of `agentcore_session`. |
-| `AgentcoreSessionJob` | Child context of one `session.invoke`. |
-| `AgentcoreSessionId` | Step that generates and checkpoints the runtime session ID. |
-| `AgentcoreCallback` | Callback that waits for a job result. |
-| `AgentcoreRequest` | Step that calls `InvokeAgentRuntime`. |
-| `AgentcoreStop` | Step that calls `StopRuntimeSession`. |
+| Member | Value | Operation |
+|---|---|---|
+| `AGENTCORE` | `Agentcore` | Child context of `agentcore`. |
+| `SESSION` | `AgentcoreSession` | Child context of `agentcore_session`. |
+| `SESSION_JOB` | `AgentcoreSessionJob` | Child context of one `session.invoke`. |
+| `SESSION_ID` | `AgentcoreSessionId` | Step that generates and checkpoints the runtime session ID. |
+| `CALLBACK` | `AgentcoreCallback` | Callback that waits for a job result. |
+| `REQUEST` | `AgentcoreRequest` | Step that calls `InvokeAgentRuntime`. |
+| `STOP` | `AgentcoreStop` | Step that calls `StopRuntimeSession`. |
 
 Replay compares each subtype with the checkpoint. These values are fixed.
 

@@ -244,7 +244,7 @@ The operations do not check their arguments before the step. The step sends them
 ## What a call does
 
 1. One step sends one request. The step is named `decider.<operation>` or `llm.ask`. Pass `name=` to rename it. Renaming an existing call breaks executions in flight.
-2. The step has a subtype from `AiOperationSubType`: `DeciderCheck`, `DeciderClassify`, `DeciderLabel`, `DeciderScore`, or `LlmAsk`. The values match the JavaScript SDK.
+2. The step has a subtype from `AiOperationSubType`, a string enum exported from `ai`: `DECIDER_CHECK` (`DeciderCheck`), `DECIDER_CLASSIFY` (`DeciderClassify`), `DECIDER_LABEL` (`DeciderLabel`), `DECIDER_SCORE` (`DeciderScore`), or `LLM_ASK` (`LlmAsk`). The values match the JavaScript SDK.
 3. The step calls the transport or boto3 directly. It sets no deadline of its own.
 4. The step checks the model's reply. A reply that is not usable fails the attempt with an error from the table below.
 5. The step result is the answer, checkpointed as plain JSON. The input is not checkpointed. A replay returns the answer and does not call the model.

@@ -93,7 +93,7 @@ Every config class is a frozen dataclass with keyword-only fields.
 | `timeout` | Yes | None | Lifetime of the session's MicroVM, from 1 second to 8 hours. It does not limit the handler or its jobs. The service ends the MicroVM at this timeout plus 5 minutes, at most 8 hours. |
 | `idle_policy` | No | `None` | The `idlePolicy` member of `RunMicrovm`. A session that suspends needs all three members and `"autoResumeEnabled": True`. |
 | `auto_suspend_on_idle` | No | `False` | Whether the worker suspends the MicroVM after no job has run for `auto_suspend_idle_time`. |
-| `auto_suspend_idle_time` | No | `None`, which means 60 seconds, or the session `timeout` when shorter | Idle time before the worker suspends. It must be at least 10 seconds and at most the session `timeout`. Set it only when `auto_suspend_on_idle` is `True`. |
+| `auto_suspend_idle_time` | No | `None`, which means `DEFAULT_AUTO_SUSPEND_IDLE_SECONDS` (60 seconds), or the session `timeout` when shorter | Idle time before the worker suspends. It must be at least 10 seconds and at most the session `timeout`. Set it only when `auto_suspend_on_idle` is `True`. |
 
 #### `MicrovmInvokeOptions`
 
@@ -119,7 +119,7 @@ The session handle also exposes `microvm_id`, the ID of the session's MicroVM.
 
 The operation picks the delivery from the input size and the config:
 
-1. A `microvm` job goes in the `RunMicrovm` request when its `run` hook payload fits in 4,096 Unicode code points and its config sets no `request.path`. The payload holds the input, the callback ID, and a few other fields. Lambda passes the payload to the worker's `run` lifecycle hook. The MicroVM gets the `NO_INGRESS` connector, so nothing can reach it.
+1. A `microvm` job goes in the `RunMicrovm` request when its `run` hook payload fits in `MAX_RUN_HOOK_PAYLOAD_LENGTH` (4,096) Unicode code points and its config sets no `request.path`. The payload holds the input, the callback ID, and a few other fields. Lambda passes the payload to the worker's `run` lifecycle hook. The MicroVM gets the `NO_INGRESS` connector, so nothing can reach it.
 2. Every other job goes over HTTP:
    - A `microvm` job whose `run` hook payload is over 4,096 code points.
    - A `microvm` job whose config sets `request.path`, whatever its size.
@@ -229,13 +229,15 @@ A step retry costs one durable operation and one more Lambda invocation. Most fa
 
 A route that answers another 4xx status fails the operation without a retry, with `MicrovmDeliveryError`. So does a redirect, 3xx. The operation does not follow redirects. The execution history stores the error message. A query in the `Location` can hold a secret. So the message names the path, and the status of a 3xx answer. It omits the `Location`, and the URL that a followed redirect reached. Set the path that the route serves, for example with its trailing slash. The JavaScript operation also fails every 3xx at once, with `MicrovmDeliveryError`.
 
-Inside the request step, a custom `retry_strategy` sees these errors from `compute.microvm`. When the step fails, the caller gets `MicrovmDeliveryError` or `MicrovmNotRunningError`.
+Inside the request step, a custom `retry_strategy` sees these errors. When the step fails, the caller gets `MicrovmDeliveryError` or `MicrovmNotRunningError`.
 
-| Error | When | Default strategy |
-|---|---|---|
-| `MicrovmRequestRejectedError` | The route answered a 4xx status other than 401 or 403, or a redirect. | Not retried |
-| `MicrovmRequestUnauthorizedError` | The route answered 401 or 403 after a new auth token. | Retried |
-| `MicrovmEndpointUnavailableError` | The first retry tier ended without an accepted request, or the invocation had too little time left. | Retried |
+| Error | Import from | When | Default strategy |
+|---|---|---|---|
+| `MicrovmRequestRejectedError` | `compute.microvm` | The route answered a 4xx status other than 401 or 403, or a redirect. | Not retried |
+| `MicrovmRequestUnauthorizedError` | `compute.microvm` | The route answered 401 or 403 after a new auth token. | Retried |
+| `MicrovmEndpointUnavailableError` | `compute.microvm` | The first retry tier ended without an accepted request, or the invocation had too little time left. | Retried |
+| `MicrovmStateError` | `compute.microvm.lifecycle` | The MicroVM is terminating, terminated, or removed. See [The state check](#the-state-check). | Not retried |
+| `MicrovmPermissionDeniedError` | `compute.microvm.lifecycle` | `GetMicrovm` was denied in the state check. The message names the permission. | Not retried |
 
 The POST ignores the proxy settings in the environment, as the JavaScript SDK's `fetch` does. boto3 reads `HTTPS_PROXY`. So in a network that reaches the MicroVM endpoint only through a proxy, the launch succeeds and every POST fails. Pass an `opener` in the config for that network, for example `urllib.request.build_opener(urllib.request.ProxyHandler({"https": "http://proxy.internal:3128"}))`. When an opener follows a redirect, the delivery still fails at once with `MicrovmDeliveryError`. The followed request carries no auth token, because the operation adds its headers as unredirected headers.
 
@@ -243,7 +245,7 @@ The 10-second reserve keeps time for the step to record its failure. A Lambda ti
 
 ### Defaults and limits
 
-- `timeout` must be between 1 second and 8 hours, because a MicroVM lives at most 8 hours. The MicroVM's `maximumDurationInSeconds` is `timeout` plus 5 minutes, at most 8 hours. So a timeout above 7 hours 55 minutes leaves the MicroVM less than 5 minutes beyond the callback's timeout.
+- `timeout` must be between 1 second and 8 hours, because a MicroVM lives at most 8 hours (`MAX_MICROVM_DURATION_SECONDS`, 28,800). The MicroVM's `maximumDurationInSeconds` is `timeout` plus 5 minutes, at most 8 hours. So a timeout above 7 hours 55 minutes leaves the MicroVM less than 5 minutes beyond the callback's timeout.
 - `job_input` is sent as JSON. So the MicroVM receives what `json.dumps` writes: a tuple arrives as a list, and a dict key that is not a string arrives as a string.
 - The worker accepts a job request body of at most 6 MiB. The body holds the JSON of `job_input` and a few job fields. The job fields take less than 3 KiB. So `job_input` can be at most `MAX_JOB_INPUT_BYTES`, 6 MiB minus 8 KiB, as UTF-8 JSON. A larger input raises `ValueError` from `microvm` or `vm.invoke` before any durable operation starts.
 - The MicroVM gets the `INTERNET_EGRESS` connector, because it needs egress to reach the Lambda callback APIs. For ingress, it gets `NO_INGRESS` with `run` hook delivery and `ALL_INGRESS` with HTTP delivery. If you set `ingress_network_connectors`, allow ingress for every job that goes over HTTP. A `microvm` job goes over HTTP when its `run` hook payload is over 4,096 code points, or when its config sets `request.path`. Every session job goes over HTTP. An empty tuple sends no connector.
@@ -541,7 +543,7 @@ The MicroVM operations handle the network, the service, and the worker lifecycle
 
 ### Job handlers
 
-1. Follow [Best practices for job handlers](../../aws-durable-execution-sdk-python-compute-worker/docs/worker.md#best-practices-for-job-handlers) in the worker README for the code that runs each job in the MicroVM.
+1. Follow [Best practices for job handlers](../../aws-durable-execution-sdk-python-compute-worker/docs/worker.md#best-practices-for-job-handlers) in the worker reference for the code that runs each job in the MicroVM.
 2. Make the side effects of a job safe to repeat.
    - The worker ignores a second delivery of a callback ID. It remembers the callback IDs of its last 1,000 finished jobs, and it forgets them when its process restarts.
    - Each `microvm` call and each `vm.invoke` creates a new callback ID. So when your code runs a job again after a failure, the worker runs it again, also in the same MicroVM.
