@@ -45,7 +45,7 @@ The AWS transports are:
 |---|---|---|
 | `agentcore_transport(runtime_arn, *, qualifier=None, client=None)` | `runtime_arn` is required. `qualifier` names a runtime endpoint. | `bedrock-agentcore` |
 | `sagemaker_transport(endpoint_name, *, client=None)` | `endpoint_name` is required. | `sagemaker-runtime` |
-| `lambda_transport(function_name, *, qualifier=None, client=None)` | `function_name` is required. `qualifier` is a version or alias. | `lambda` |
+| `lambda_transport(function_name, *, qualifier=None, client=None)` | `function_name` is required. `qualifier` is a version or alias. The default is `$LATEST`. | `lambda` |
 
 Each `client` replaces the default boto3 client, for example to set a Region or to pass a test fake.
 

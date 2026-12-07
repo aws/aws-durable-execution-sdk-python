@@ -62,7 +62,7 @@ The MicroVM operations also provide:
 - The `run` lifecycle hook for small inputs and HTTP delivery for larger inputs or a named route.
 - Parallel jobs through `map` and `parallel`.
 - `auto_suspend_on_idle` and `suspend_after`, with service-managed resume.
-- Two retry tiers, heartbeat timeouts, typed errors, and operation subtypes.
+- Two retry tiers, heartbeat timeouts, and typed errors.
 
 The [MicroVM operations guide](https://github.com/aws/aws-durable-execution-sdk-python/blob/main/packages/aws-durable-execution-sdk-python-extensions/docs/microvm.md) covers configuration, delivery, sessions, suspending, retries, errors, limits, permissions, and examples.
 
@@ -160,7 +160,7 @@ The [AI operations guide](https://github.com/aws/aws-durable-execution-sdk-pytho
 
 | Guide | What it covers |
 |---|---|
-| [MicroVM operations](https://github.com/aws/aws-durable-execution-sdk-python/blob/main/packages/aws-durable-execution-sdk-python-extensions/docs/microvm.md) | `microvm`, `microvm_session`, all config options, delivery, operation trees, subtypes, retries, errors, suspend and resume, limits, permissions, and best practices. |
+| [MicroVM operations](https://github.com/aws/aws-durable-execution-sdk-python/blob/main/packages/aws-durable-execution-sdk-python-extensions/docs/microvm.md) | `microvm`, `microvm_session`, all config options, delivery, operation trees, retries, errors, suspend and resume, limits, permissions, the worker contract, and best practices. |
 | [AgentCore operations](https://github.com/aws/aws-durable-execution-sdk-python/blob/main/packages/aws-durable-execution-sdk-python-extensions/docs/agentcore.md) | `agentcore`, `agentcore_session`, all config options, operation trees, subtypes, runtime sessions and instances, retries, errors, limits, permissions, and best practices. |
 | [AI operations](https://github.com/aws/aws-durable-execution-sdk-python/blob/main/packages/aws-durable-execution-sdk-python-extensions/docs/ai.md) | `decider()`, `llm()`, all config options, model hosts, custom transports, limits, errors, retries, permissions, and testing. |
 | [Compute worker](https://github.com/aws/aws-durable-execution-sdk-python/tree/main/packages/aws-durable-execution-sdk-python-compute-worker) | The code that runs in a MicroVM or an AgentCore Runtime agent. |

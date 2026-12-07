@@ -73,7 +73,7 @@ Every config class is a frozen dataclass with keyword-only fields.
 | Field | Required | Default | Meaning |
 |---|---|---|---|
 | `timeout` | Yes | None | Longest time to wait for the result, from 1 second to 8 hours. |
-| `heartbeat_timeout` | No | `None`, no heartbeat timeout | Longest time between heartbeats. The first period starts before launch, so it must cover launch, retries, boot, and delivery. |
+| `heartbeat_timeout` | No | `None`, no heartbeat timeout | Longest time between heartbeats. It must be at least 1 second. The first period starts before launch, so it must cover launch, retries, boot, and delivery. |
 | `request` | No | `None`, automatic delivery | HTTP delivery settings. The operation selects `run` hook or HTTP delivery from the input size and `request.path`. |
 
 `request` is a `MicrovmRequestConfig`:
@@ -101,8 +101,8 @@ Each `vm.invoke` takes the `MicrovmRequestConfig` fields plus:
 
 | Field | Required | Default | Meaning |
 |---|---|---|---|
-| `timeout` | Yes | None | Longest time to wait for this job, at most 8 hours. It starts before delivery and includes a resume. |
-| `heartbeat_timeout` | No | `None`, no heartbeat timeout | Longest time between heartbeats for this job. Set it on every job. |
+| `timeout` | Yes | None | Longest time to wait for this job, from 1 second to 8 hours. It starts before delivery and includes a resume. |
+| `heartbeat_timeout` | No | `None`, no heartbeat timeout | Longest time between heartbeats for this job. It must be at least 1 second. Set it on every job. |
 | `suspend_after` | No | `False` | Whether the durable function suspends the MicroVM after this job's result arrives. Use it only on the job before a long wait. |
 
 The session handle also exposes `microvm_id`, the ID of the session's MicroVM.
@@ -246,6 +246,21 @@ The function's execution role needs:
 The function's role does not need `lambda:ResumeMicrovm`. The SDK does not resume a MicroVM. The service resumes it on the next request.
 
 The MicroVM execution role (`execution_role_arn`) needs `lambda:SendDurableExecutionCallbackSuccess`, `lambda:SendDurableExecutionCallbackFailure`, and `lambda:SendDurableExecutionCallbackHeartbeat` on the function ARN (`arn:aws:lambda:<region>:<account>:function:<name>:*`).
+
+### The contract with the code in the MicroVM
+
+[`aws-durable-execution-sdk-python-compute-worker`](../../aws-durable-execution-sdk-python-compute-worker) implements this contract. Use it, or implement the steps below yourself. The job documents are the same in every SDK language, so the JavaScript worker also works.
+
+The image must enable the `run` lifecycle hook. The service then also requires the `ready` image hook. With `run` hook delivery, the `run` hook body carries a `runHookPayload` JSON string with `version`, `region`, and the `job`. With HTTP delivery, the job arrives as the body of a POST to `DEFAULT_MICROVM_JOB_PATH` (`/durable-execution/v1/job`), or to `request.path` when you set one. That body has the job fields at the top level, with `version`, `region`, and an optional `microvmId`. The worker reference describes both [job documents](../../aws-durable-execution-sdk-python-compute-worker/docs/worker.md#the-job-documents).
+
+The code in the MicroVM must:
+
+1. Return HTTP 200 from the `run` hook within the hook timeout, at most 60 seconds.
+2. Answer a job request with a 2xx status at once, and run the job in the background. Ignore a second request for a callback ID that it already ran.
+3. Ignore fields that it does not know, in the job request and in the `run` hook payload.
+4. Create its AWS clients after the `run` hook or the first job request arrives, not at image build. Lambda snapshots the running process at build time, and every MicroVM from the image shares that state.
+5. When `heartbeatTimeoutSeconds` is set, call `SendDurableExecutionCallbackHeartbeat` more often than that interval.
+6. When the job ends, call `SendDurableExecutionCallbackSuccess` with a JSON result of at most 256 KB, or `SendDurableExecutionCallbackFailure` with an error.
 
 ## `microvm_session`: run several jobs in one MicroVM
 
@@ -421,7 +436,7 @@ The setting works with or without `auto_suspend_on_idle`. With both, the functio
 
 The call is not a durable operation, so these rules are yours to follow. The session adds no guard for them:
 
-1. Do not use it on a job that runs next to other jobs of the session (`map`, `parallel`, promise combinators). Those jobs freeze until a later request makes the service resume the MicroVM, and can hit their heartbeat timeout.
+1. Do not use it on a job that runs next to other jobs of the session (`map`, `parallel`). Those jobs freeze until a later request makes the service resume the MicroVM, and can hit their heartbeat timeout.
 2. The suspend runs inside the job's child context, so it follows the child context replay rules. A result larger than the child context checkpoint limit makes the child context run again on replay, and each run suspends again.
 3. A retry after the Lambda invocation fails can send the suspend again. The invocation can also end while the call runs, when other operations wait. The call is then sent again. Suspending a suspended MicroVM succeeds.
 4. Adding or removing `suspend_after` changes what the session does on replay. Change it only through a new function version.
