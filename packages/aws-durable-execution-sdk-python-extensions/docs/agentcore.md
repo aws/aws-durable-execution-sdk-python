@@ -138,6 +138,11 @@ The next request with the same session ID after an instance ends gets a new inst
 
 `agentcore_session` creates one runtime session ID and calls your handler. The handler sends jobs with `session.invoke`. Every job goes to the same session. The operation stops the session when the handler returns or raises, and returns the handler's value.
 
+A durable wait in the handler does not stop the session. The SDK suspends the invocation during a wait, and the session continues in the next invocation. Two SDK errors also skip the stop:
+
+- A retryable `InvocationError` makes Lambda retry the invocation. The handler runs again and reaches the same session.
+- An `ExecutionError` fails the execution without a retry. The session is not stopped, so its instance ends at the runtime's idle timeout.
+
 ```python
 import os
 from typing import Any

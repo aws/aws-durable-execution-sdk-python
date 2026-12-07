@@ -174,7 +174,18 @@ The terminate step runs only when the operation sees the job's outcome. In these
 
 ### Errors
 
-Every MicroVM failure is a `MicrovmError`. Catch the base class for all of them, or a subclass for one kind:
+Every MicroVM failure is a `MicrovmError`, and every `MicrovmError` is a `ComputeError`. Catch `ComputeError` for a failure of any compute type, `MicrovmError` for every MicroVM failure, or a subclass for one kind:
+
+```text
+DurableOperationError            (core SDK)
+└── ComputeError                  (any compute type)
+    └── MicrovmError
+        ├── MicrovmLaunchError
+        ├── MicrovmDeliveryError
+        │   └── MicrovmNotRunningError
+        ├── MicrovmJobFailedError
+        └── MicrovmTimeoutError
+```
 
 | Error | When |
 |---|---|
@@ -243,10 +254,11 @@ The function's execution role needs:
 - `lambda:PassNetworkConnector` on the connectors that the MicroVM uses. `RunMicrovm` authorizes each connector separately. With the defaults, that is `arn:aws:lambda:<region>:aws:network-connector:aws-network-connector:*`.
 - `iam:PassRole` on the MicroVM execution role.
 - `lambda:GetMicrovm`, for HTTP delivery, from `microvm` and from a session. A job over HTTP checks the MicroVM state after an HTTP 502 with `x-aws-proxy-error: MICROVM_CONNECT_FAILED` or a request without an answer. Without `lambda:GetMicrovm`, a job whose request gets that answer, or no answer, fails at once with `MicrovmDeliveryError`, and the message names `lambda:GetMicrovm`. A role without `lambda:GetMicrovm` fails a job whose request gets no answer, even when the MicroVM runs, for example a worker that takes more than 10 seconds to listen. See [The state check](#the-state-check).
+- `lambda:SuspendMicrovm` on the MicroVM image, for a session job with `suspend_after`. The function calls it after the job. See [Suspending after a job](#suspending-after-a-job).
 
 The function's role does not need `lambda:ResumeMicrovm`. The SDK does not resume a MicroVM. The service resumes it on the next request.
 
-The MicroVM execution role (`execution_role_arn`) needs `lambda:SendDurableExecutionCallbackSuccess`, `lambda:SendDurableExecutionCallbackFailure`, and `lambda:SendDurableExecutionCallbackHeartbeat` on the function ARN (`arn:aws:lambda:<region>:<account>:function:<name>:*`).
+The MicroVM execution role (`execution_role_arn`) needs `lambda:SendDurableExecutionCallbackSuccess`, `lambda:SendDurableExecutionCallbackFailure`, and `lambda:SendDurableExecutionCallbackHeartbeat` on the function ARN (`arn:aws:lambda:<region>:<account>:function:<name>:*`). For a session with `auto_suspend_on_idle`, it also needs `lambda:SuspendMicrovm` on the MicroVM image. See [Suspending an idle MicroVM](#suspending-an-idle-microvm).
 
 ### The contract with the code in the MicroVM
 
