@@ -278,12 +278,13 @@ The image must enable the `run` lifecycle hook. The service then also requires t
 
 The code in the MicroVM must:
 
-1. Return HTTP 200 from the `run` hook within the hook timeout, at most 60 seconds.
+1. Return HTTP 200 from the `run` hook within the hook timeout, at most 60 seconds. A failed or timed-out `run` hook can send the MicroVM straight to `TERMINATING`.
 2. Answer a job request with a 2xx status at once, and run the job in the background. Ignore a second request for a callback ID that it already ran.
-3. Ignore fields that it does not know, in the job request and in the `run` hook payload.
-4. Create its AWS clients after the `run` hook or the first job request arrives, not at image build. Lambda snapshots the running process at build time, and every MicroVM from the image shares that state.
-5. When `heartbeatTimeoutSeconds` is set, call `SendDurableExecutionCallbackHeartbeat` more often than that interval.
-6. When the job ends, call `SendDurableExecutionCallbackSuccess` with a JSON result of at most 256 KB, or `SendDurableExecutionCallbackFailure` with an error.
+3. Run a job request without waiting for the `run` hook. The endpoint can accept requests before Lambda sends the hook. So the job request body carries the MicroVM ID too.
+4. Ignore fields that it does not know, in the job request and in the `run` hook payload.
+5. Create its AWS clients after the `run` hook or the first job request arrives, not at image build. Lambda snapshots the running process at build time, and every MicroVM from the image shares that state.
+6. When `heartbeatTimeoutSeconds` is set, call `SendDurableExecutionCallbackHeartbeat` more often than that interval, for example every third of it.
+7. When the job ends, call `SendDurableExecutionCallbackSuccess` with a JSON result of at most 256 KB, or `SendDurableExecutionCallbackFailure` with an error.
 
 ## `microvm_session`: run several jobs in one MicroVM
 
@@ -501,9 +502,9 @@ A session needs the permissions of `microvm` with HTTP delivery: `lambda:RunMicr
 
 ### Subtypes
 
-The JavaScript operations record MicroVM subtypes, such as `Microvm` on the child context, `MicrovmSession` on a session, and `MicrovmLaunch` on the launch step. The core SDK accepts a custom `sub_type` on `StepConfig`, `ChildConfig`, and `CallbackConfig`. This package does not set it yet, so it records the SDK's default subtypes.
+The JavaScript operations record MicroVM subtypes, such as `Microvm` on the child context, `MicrovmSession` on a session, and `MicrovmLaunch` on the launch step. The core SDK accepts a custom `sub_type` on `StepConfig`, `ChildConfig`, and `CallbackConfig`. The MicroVM operations do not set it yet, so they record the SDK's default subtypes. The AgentCore and AI operations of this package do record their own subtypes: see [Operation subtypes](agentcore.md#operation-subtypes) and `AiOperationSubType` in the [AI guide](ai.md#what-a-call-does).
 
-On replay, the SDK compares the subtype of each operation with its checkpoint. A mismatch fails the execution with `NonDeterministicExecutionError`. So a release that changes the subtypes fails every execution that waits on a MicroVM during the deploy. This package records the SDK's default subtypes now. A later release that adds MicroVM subtypes will fail replay of executions that started before it. So let those executions end before you deploy that release, or invoke through a published version or an alias.
+On replay, the SDK compares the subtype of each operation with its checkpoint. A mismatch fails the execution with `NonDeterministicExecutionError`. So a release that changes the subtypes fails every execution that waits on a MicroVM during the deploy. A later release that adds MicroVM subtypes will fail replay of executions that started before it. So let those executions end before you deploy that release, or invoke through a published version or an alias.
 
 ## Best practices for MicroVM operations
 

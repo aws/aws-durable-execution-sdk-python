@@ -297,7 +297,7 @@ The error classes are restored from checkpoints on replay. An `agentcore` call i
 These errors are raised before any durable operation starts:
 
 - For `agentcore`: `ValidationError` for an empty name, a timeout or heartbeat timeout under 1 second, or no Region; `TypeError` for an input that is not JSON-serializable; `ValueError` for an input over `MAX_JOB_INPUT_BYTES`.
-- For `agentcore_session`: `ValidationError` for an empty name. The session checks nothing else before it starts. Each `session.invoke` checks its own name, timeouts, input, and Region, and raises inside the handler before its job's durable operations start. A first argument that is not a durable context, such as a job name passed first, raises `AttributeError`.
+- For `agentcore_session`: `ValidationError` for an empty name. The session checks nothing else before it starts. Each `session.invoke` checks its own name, timeouts, input, and Region, and raises inside the handler before its job's durable operations start. A call with the context and the name swapped raises `ValidationError`, because the name check runs first. Any other first argument that is not a durable context, as in `session.invoke("build", "build", ...)`, raises `AttributeError`.
 
 The operation does not check `agent_runtime_arn` or `qualifier`. boto3 and the service reject a value that is not valid. The request step then fails, and the operation raises `AgentcoreDeliveryError`.
 
