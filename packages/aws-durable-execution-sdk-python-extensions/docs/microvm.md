@@ -426,7 +426,7 @@ The worker must support `auto_suspend_on_idle`. The JavaScript worker [`@aws/dur
 
 ### Suspending after a job
 
-`MicrovmInvokeOptions(suspend_after=True)` makes the durable function suspend the MicroVM after this job. It is an option of one job, not of the session. `microvm` raises `ValidationError` for it, because `microvm` terminates its MicroVM after its one job. A value that is not a `bool` raises `ValidationError` too, before the job's durable operations start.
+`MicrovmInvokeOptions(suspend_after=True)` makes the durable function suspend the MicroVM after this job. It is an option of one job, not of the session. `MicrovmConfig` has no `suspend_after` field, because `microvm` terminates its MicroVM after its one job. Only `vm.invoke` takes it. A `MicrovmInvokeOptions` with `suspend_after=True` passed as `MicrovmConfig.request` raises `ValidationError`. A value that is not a `bool` raises `ValidationError` too, before the job's durable operations start.
 
 ```python
 build = vm.invoke(
