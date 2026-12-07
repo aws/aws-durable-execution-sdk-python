@@ -42,7 +42,7 @@ The code in the MicroVM receives the job and reports its result. The worker pack
 
 The calls have these shapes. The arguments after `name` are keyword-only:
 
-```python
+```text
 microvm(context, name, *, job_input, config: MicrovmConfig)
 microvm_session(context, name, *, config: MicrovmSessionConfig, handler)
 vm.invoke(context, name, *, job_input, options: MicrovmInvokeOptions)
