@@ -210,6 +210,17 @@ def test_non_2xx_raises_with_status_and_detail(http_capture: HttpCapture) -> Non
     assert "security_exception" in str(info.value)
 
 
+def test_non_2xx_with_empty_body_omits_error_detail(
+    http_capture: HttpCapture,
+) -> None:
+    http_capture.status = 503
+    http_capture.response_body = b""
+    exporter = ElasticExporter(endpoint=http_capture.url, api_key="k")
+    with pytest.raises(RuntimeError) as info:
+        exporter.export(_record())
+    assert str(info.value) == "Elastic index failed: 503 Service Unavailable"
+
+
 def test_201_created_is_success(http_capture: HttpCapture) -> None:
     http_capture.status = 201
     ElasticExporter(endpoint=http_capture.url, api_key="k").export(_record())
