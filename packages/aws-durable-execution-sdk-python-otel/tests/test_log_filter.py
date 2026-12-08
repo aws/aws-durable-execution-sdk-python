@@ -623,6 +623,9 @@ def test_finished_invocation_does_not_correlate_later_records():
 class _SpanProcessorFailingOnEnd(SpanProcessor):
     """Raises when a span ends, standing in for customer span-processor code."""
 
+    def __init__(self) -> None:
+        self.failures = 0
+
     def on_start(self, span, parent_context=None) -> None:
         pass
 
@@ -630,6 +633,7 @@ class _SpanProcessorFailingOnEnd(SpanProcessor):
         # The fallback root is exported during Start. Fail the later shutdown
         # path that this regression is intended to exercise.
         if span.name != "DurableExecutionRoot":
+            self.failures += 1
             raise RuntimeError("span processor on_end failed")
 
 
@@ -648,7 +652,8 @@ def test_invocation_is_released_when_span_shutdown_fails(plugin_class):
     records to its finished spans.
     """
     provider = TracerProvider()
-    provider.add_span_processor(_SpanProcessorFailingOnEnd())
+    processor = _SpanProcessorFailingOnEnd()
+    provider.add_span_processor(processor)
     plugin = plugin_class(
         OtelPluginConfig(
             tracer_provider=provider,
@@ -658,9 +663,14 @@ def test_invocation_is_released_when_span_shutdown_fails(plugin_class):
     )
     plugin.on_invocation_start(_invocation_start_info())
 
-    with pytest.raises(RuntimeError, match="span processor on_end failed"):
+    # The OTel SDK logs and drops span-processor exceptions in some versions
+    # and propagates them in others. The invocation must be released either way.
+    try:
         plugin.on_invocation_end(_invocation_end_info())
+    except RuntimeError as error:
+        assert "span processor on_end failed" in str(error)
 
+    assert processor.failures > 0
     assert plugin not in log_filter_module._open_invocations
     # This thread carried the claim, so it is the thread a later record would be
     # mis-attributed on.
