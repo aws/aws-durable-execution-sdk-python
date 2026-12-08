@@ -2208,7 +2208,7 @@ def _too_large(
        the 400.
 
     The MicroVM operations of the JS package
-    (``@aws/durable-execution-sdk-js-extras``) and the Python package
+    (``@aws/durable-execution-sdk-js-extensions``) and the Python package
     (``aws-durable-execution-sdk-python-extensions``) reject a job input that
     does not fit before they send the job. So only another sender can get
     the reset.

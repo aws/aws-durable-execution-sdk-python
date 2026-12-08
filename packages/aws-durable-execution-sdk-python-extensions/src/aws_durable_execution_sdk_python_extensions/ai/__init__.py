@@ -6,7 +6,7 @@
 This module is experimental. Every export can change or be removed in any
 release.
 
-The exports match ``@aws/durable-execution-sdk-js-extras/ai``:
+The exports match ``@aws/durable-execution-sdk-js-extensions/ai``:
 
 - :func:`decider` returns ``check``, ``classify``, ``label``, and ``score``.
   Each one asks a Strands Decider one typed question in one step.
