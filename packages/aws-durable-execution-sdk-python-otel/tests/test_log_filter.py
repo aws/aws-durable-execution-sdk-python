@@ -23,7 +23,7 @@ from aws_durable_execution_sdk_python.plugin import (
 )
 from opentelemetry import trace
 from opentelemetry.context import Context
-from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace import SynchronousMultiSpanProcessor, TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor, SpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.trace import (
@@ -637,6 +637,14 @@ class _SpanProcessorFailingOnEnd(SpanProcessor):
             raise RuntimeError("span processor on_end failed")
 
 
+class _SpanProcessorsRaisingOnEnd(SynchronousMultiSpanProcessor):
+    """A customer's active span processor that does not catch span-processor errors."""
+
+    def on_end(self, span) -> None:
+        for span_processor in self._span_processors:
+            span_processor.on_end(span)
+
+
 @pytest.mark.parametrize(
     "plugin_class",
     [InvocationOtelPlugin, ExecutionOtelPlugin],
@@ -651,7 +659,10 @@ def test_invocation_is_released_when_span_shutdown_fails(plugin_class):
     the environment, and a thread still carrying its claim would keep correlating
     records to its finished spans.
     """
-    provider = TracerProvider()
+    # A customer can pass their own active span processor that does not catch
+    # span-processor errors, so the plugin receives them. This test checks that
+    # case. OTel SDK versions before 1.46.0 behave the same way by default.
+    provider = TracerProvider(active_span_processor=_SpanProcessorsRaisingOnEnd())
     processor = _SpanProcessorFailingOnEnd()
     provider.add_span_processor(processor)
     plugin = plugin_class(
@@ -663,12 +674,8 @@ def test_invocation_is_released_when_span_shutdown_fails(plugin_class):
     )
     plugin.on_invocation_start(_invocation_start_info())
 
-    # The OTel SDK logs and drops span-processor exceptions in some versions
-    # and propagates them in others. The invocation must be released either way.
-    try:
+    with pytest.raises(RuntimeError, match="span processor on_end failed"):
         plugin.on_invocation_end(_invocation_end_info())
-    except RuntimeError as error:
-        assert "span processor on_end failed" in str(error)
 
     assert processor.failures > 0
     assert plugin not in log_filter_module._open_invocations
