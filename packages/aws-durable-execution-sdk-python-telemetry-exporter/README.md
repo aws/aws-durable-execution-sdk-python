@@ -191,19 +191,145 @@ overwrites the document. `endpoint` must be a valid `http://` or `https://`
 URL. `index_name` must be a literal valid Elasticsearch index or alias name
 without `/`, `?`, or `#`, not a data stream, because data streams do not
 support updating an existing document by id. `max_record_size_bytes` must be a
-positive integer. The API key requires `write` on the index (or `create` plus
-`index`), plus `auto_configure`/`create_index` if the index is created on first
-write. Works with Elastic Cloud Hosted, Elastic Cloud Serverless, and
+positive integer. The API key requires `index` (or `write`) on the index, plus
+`auto_configure` and `create_index` for first-write auto-creation. Works with
+Elastic Cloud Hosted, Elastic Cloud Serverless, and
 self-managed Elasticsearch. `auth="apiKey"` (default) sends
 `Authorization: ApiKey <api_key>`, where `api_key` is the base64-encoded
 `id:api_key` value (the `encoded` field returned by `POST /_security/api_key`).
-`auth="basic"` uses `username`/`password`. The exporter does not create
-indices, templates, or lifecycle policies, and does not retry.
+`auth="basic"` uses `username`/`password`. `timeout_ms` (default 10000) applies to
+each socket operation (connect, each request write, and each response read), not
+to the whole request. The exporter does not create indices, templates, or
+lifecycle policies, and does not retry.
 
-On dynamic mapping, `executionArn` is indexed as `text` with a `.keyword`
-subfield, so exact-match queries and aggregations use `executionArn.keyword`.
-For a stable mapping, create an index template mapping `executionArn` as
-`keyword` before the first export.
+An **index template is required before the first export**. `input`, `output`, and
+`operations[].result` are arbitrary JSON, so Elasticsearch's dynamic mapping can
+otherwise fix a field's type from its first value and reject a later value of a
+different type (for example, an object followed by a string) with HTTP 400,
+dropping the whole record. The template disables dynamic mapping and explicitly
+maps the known fields. Unmapped fields stay in `_source` but are not indexed, so
+their types can vary. Without this template, records whose `input`, `output`, or
+operation results change type are rejected and dropped.
+
+The pattern `durable-execution-telemetry*` matches the default `index_name`.
+If you use another index name, it must match the pattern; update the pattern
+when you use a different name.
+
+```text
+PUT _index_template/durable-execution-telemetry
+{
+  "index_patterns": [
+    "durable-execution-telemetry*"
+  ],
+  "priority": 100,
+  "template": {
+    "mappings": {
+      "dynamic": false,
+      "properties": {
+        "recordType": {
+          "type": "keyword"
+        },
+        "schemaVersion": {
+          "type": "keyword"
+        },
+        "emittedAt": {
+          "type": "date"
+        },
+        "executionArn": {
+          "type": "keyword"
+        },
+        "executionName": {
+          "type": "keyword"
+        },
+        "functionName": {
+          "type": "keyword"
+        },
+        "functionQualifier": {
+          "type": "keyword"
+        },
+        "region": {
+          "type": "keyword"
+        },
+        "accountId": {
+          "type": "keyword"
+        },
+        "status": {
+          "type": "keyword"
+        },
+        "startTime": {
+          "type": "date"
+        },
+        "endTime": {
+          "type": "date"
+        },
+        "durationMs": {
+          "type": "long"
+        },
+        "error": {
+          "properties": {
+            "name": {
+              "type": "keyword"
+            },
+            "message": {
+              "type": "text"
+            }
+          }
+        },
+        "truncated": {
+          "type": "boolean"
+        },
+        "operations": {
+          "properties": {
+            "id": {
+              "type": "keyword"
+            },
+            "name": {
+              "type": "keyword"
+            },
+            "type": {
+              "type": "keyword"
+            },
+            "subType": {
+              "type": "keyword"
+            },
+            "parentId": {
+              "type": "keyword"
+            },
+            "status": {
+              "type": "keyword"
+            },
+            "startTime": {
+              "type": "date"
+            },
+            "endTime": {
+              "type": "date"
+            },
+            "durationMs": {
+              "type": "long"
+            },
+            "attempt": {
+              "type": "long"
+            },
+            "error": {
+              "properties": {
+                "name": {
+                  "type": "keyword"
+                },
+                "message": {
+                  "type": "text"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+```
+
+With the template, `executionArn` is a `keyword` field, so exact-match queries
+and aggregations use `executionArn` directly.
 
 ```python
 ElasticExporter(endpoint="https://my-deployment.es.us-east-1.aws.elastic.cloud", api_key="<encoded>")

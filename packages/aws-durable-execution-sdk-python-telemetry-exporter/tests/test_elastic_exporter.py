@@ -294,6 +294,21 @@ def test_network_error_still_propagates(http_capture: HttpCapture) -> None:
         exporter.export(_record())
 
 
+def test_timeout_defaults_to_10_seconds() -> None:
+    assert ElasticExporter(endpoint="https://d", api_key="k").timeout_ms == 10_000
+
+
+def test_export_fails_within_timeout_for_a_silent_peer(
+    http_capture: HttpCapture,
+) -> None:
+    http_capture.delay_seconds = 3.0
+    exporter = ElasticExporter(endpoint=http_capture.url, api_key="k", timeout_ms=200)
+    start = time.monotonic()
+    with pytest.raises(TimeoutError):
+        exporter.export(_record())
+    assert time.monotonic() - start < 2.0
+
+
 def test_basic_auth_accepts_an_empty_password(http_capture: HttpCapture) -> None:
     ElasticExporter(
         endpoint=http_capture.url,

@@ -48,6 +48,7 @@ class ElasticExporter:
         api_key: str | None = None,
         username: str | None = None,
         password: str | None = None,
+        timeout_ms: int = 10_000,
         max_record_size_bytes: int | None = None,
     ) -> None:
         self.endpoint = endpoint[:-1] if endpoint.endswith("/") else endpoint
@@ -62,6 +63,7 @@ class ElasticExporter:
         self.api_key = api_key
         self.username = username
         self.password = password
+        self.timeout_ms = timeout_ms
         self.max_record_size_bytes: int | None = (
             10_000_000 if max_record_size_bytes is None else max_record_size_bytes
         )
@@ -85,7 +87,9 @@ class ElasticExporter:
 
         invalid_header = False
         try:
-            status, reason, detail = http_send("PUT", url, headers, body)
+            status, reason, detail = http_send(
+                "PUT", url, headers, body, timeout=self.timeout_ms / 1000
+            )
         except ValueError as exc:
             # http.client rejects an invalid header value (for example a key
             # read from a file with a trailing newline) with a ValueError whose
