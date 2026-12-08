@@ -5,7 +5,7 @@
 
 This module is experimental. Its API can change in any release.
 
-The exports match ``@aws/durable-execution-sdk-js-extras/compute/microvm``.
+The exports match ``@aws/durable-execution-sdk-js-extensions/compute/microvm``.
 """
 
 from aws_durable_execution_sdk_python_extensions.compute.errors import ComputeError
