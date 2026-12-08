@@ -187,12 +187,14 @@ OpenSearchExporter(endpoint="https://my-domain.us-east-1.es.amazonaws.com", regi
 
 `PUT {endpoint}/{index_name}/_doc/{executionArn}` (default index
 `durable-execution-telemetry`), so a later export for the same execution
-overwrites the document. `index_name` must be a regular index or alias, not a
-data stream, because data streams do not support updating an existing document
-by id. The API key requires `write` on the index (or `create` plus `index`),
-plus `auto_configure`/`create_index` if the index is created on first write.
-Works with Elastic Cloud Hosted, Elastic Cloud Serverless, and self-managed
-Elasticsearch. `auth="apiKey"` (default) sends
+overwrites the document. `endpoint` must be a valid `http://` or `https://`
+URL. `index_name` must be a literal valid Elasticsearch index or alias name
+without `/`, `?`, or `#`, not a data stream, because data streams do not
+support updating an existing document by id. `max_record_size_bytes` must be a
+positive integer. The API key requires `write` on the index (or `create` plus
+`index`), plus `auto_configure`/`create_index` if the index is created on first
+write. Works with Elastic Cloud Hosted, Elastic Cloud Serverless, and
+self-managed Elasticsearch. `auth="apiKey"` (default) sends
 `Authorization: ApiKey <api_key>`, where `api_key` is the base64-encoded
 `id:api_key` value (the `encoded` field returned by `POST /_security/api_key`).
 `auth="basic"` uses `username`/`password`. The exporter does not create
