@@ -9,6 +9,7 @@ import base64
 import json
 import threading
 import time
+import traceback
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Iterator
@@ -259,6 +260,38 @@ def test_basic_auth_requires_username_and_password(
             username=username,
             password=password,
         )
+
+
+@pytest.mark.parametrize("api_key", ["SECRETKEY\n", "SECRET\nKEY", "SECRETKEY\r\n"])
+def test_invalid_header_error_does_not_leak_api_key(
+    http_capture: HttpCapture, api_key: str
+) -> None:
+    exporter = ElasticExporter(endpoint=http_capture.url, api_key=api_key)
+    with pytest.raises(RuntimeError) as info:
+        exporter.export(_record())
+
+    error = info.value
+    assert str(error) == (
+        "Elastic request could not be built: the Authorization header "
+        "value is not valid in an HTTP header"
+    )
+    assert error.__cause__ is None
+    assert error.__context__ is None
+    assert error.__suppress_context__ is True
+    texts = [
+        str(error),
+        repr(error),
+        "".join(traceback.format_exception(error)),
+    ]
+    for text in texts:
+        assert "SECRET" not in text
+    assert http_capture.requests == []
+
+
+def test_network_error_still_propagates(http_capture: HttpCapture) -> None:
+    exporter = ElasticExporter(endpoint="http://127.0.0.1:1", api_key="k")
+    with pytest.raises(OSError):
+        exporter.export(_record())
 
 
 def test_basic_auth_accepts_an_empty_password(http_capture: HttpCapture) -> None:

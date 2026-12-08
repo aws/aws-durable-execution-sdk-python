@@ -83,7 +83,23 @@ class ElasticExporter:
         else:
             headers["Authorization"] = f"ApiKey {self.api_key}"
 
-        status, reason, detail = http_send("PUT", url, headers, body)
+        invalid_header = False
+        try:
+            status, reason, detail = http_send("PUT", url, headers, body)
+        except ValueError as exc:
+            # http.client rejects an invalid header value (for example a key
+            # read from a file with a trailing newline) with a ValueError whose
+            # text quotes the value. Network errors are OSError, not ValueError.
+            if not str(exc).startswith("Invalid header"):
+                raise
+            invalid_header = True
+        if invalid_header:
+            # Raised outside the except block so __context__ stays empty too.
+            msg = (
+                "Elastic request could not be built: the Authorization header "
+                "value is not valid in an HTTP header"
+            )
+            raise RuntimeError(msg) from None
         if not 200 <= status < 300:
             msg = f"Elastic index failed: {status} {reason}"
             if detail:
