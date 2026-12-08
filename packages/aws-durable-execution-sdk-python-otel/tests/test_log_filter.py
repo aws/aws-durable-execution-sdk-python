@@ -23,7 +23,7 @@ from aws_durable_execution_sdk_python.plugin import (
 )
 from opentelemetry import trace
 from opentelemetry.context import Context
-from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace import SynchronousMultiSpanProcessor, TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor, SpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.trace import (
@@ -623,6 +623,9 @@ def test_finished_invocation_does_not_correlate_later_records():
 class _SpanProcessorFailingOnEnd(SpanProcessor):
     """Raises when a span ends, standing in for customer span-processor code."""
 
+    def __init__(self) -> None:
+        self.failures = 0
+
     def on_start(self, span, parent_context=None) -> None:
         pass
 
@@ -630,7 +633,16 @@ class _SpanProcessorFailingOnEnd(SpanProcessor):
         # The fallback root is exported during Start. Fail the later shutdown
         # path that this regression is intended to exercise.
         if span.name != "DurableExecutionRoot":
+            self.failures += 1
             raise RuntimeError("span processor on_end failed")
+
+
+class _SpanProcessorsRaisingOnEnd(SynchronousMultiSpanProcessor):
+    """A customer's active span processor that does not catch span-processor errors."""
+
+    def on_end(self, span) -> None:
+        for span_processor in self._span_processors:
+            span_processor.on_end(span)
 
 
 @pytest.mark.parametrize(
@@ -647,8 +659,12 @@ def test_invocation_is_released_when_span_shutdown_fails(plugin_class):
     the environment, and a thread still carrying its claim would keep correlating
     records to its finished spans.
     """
-    provider = TracerProvider()
-    provider.add_span_processor(_SpanProcessorFailingOnEnd())
+    # A customer can pass their own active span processor that does not catch
+    # span-processor errors, so the plugin receives them. This test checks that
+    # case. OTel SDK versions before 1.46.0 behave the same way by default.
+    provider = TracerProvider(active_span_processor=_SpanProcessorsRaisingOnEnd())
+    processor = _SpanProcessorFailingOnEnd()
+    provider.add_span_processor(processor)
     plugin = plugin_class(
         OtelPluginConfig(
             tracer_provider=provider,
@@ -661,6 +677,7 @@ def test_invocation_is_released_when_span_shutdown_fails(plugin_class):
     with pytest.raises(RuntimeError, match="span processor on_end failed"):
         plugin.on_invocation_end(_invocation_end_info())
 
+    assert processor.failures > 0
     assert plugin not in log_filter_module._open_invocations
     # This thread carried the claim, so it is the thread a later record would be
     # mis-attributed on.
