@@ -1,0 +1,28 @@
+{
+  "bindingVersion": 1,
+  "fixtures": {
+    "native-overlap": "barrier",
+    "normal-return": "success",
+    "deadline-during-step": "deadline",
+    "peer-recovery": "deadline",
+    "suspension-retry": "replay",
+    "warm-reuse": "warm-owner",
+    "normal-failure": "failure",
+    "peer": "barrier",
+    "recovery": "barrier",
+    "warm": "warm-probe"
+  },
+  "failureErrorType": "ValueError",
+  "workerIdentity": "process",
+  "suspension": "callback",
+  "callbackPayload": "marker",
+  "recoveryPolicy": "reuse-worker",
+  "replayEffects": [
+    { "operation": "success", "count": 1 },
+    { "operation": "failure", "count": 1 },
+    { "operation": "retry", "count": 2 },
+    { "operation": "item", "count": 1, "values": [1, 2, 3] },
+    { "operation": "left", "count": 1 },
+    { "operation": "right", "count": 1 }
+  ]
+}
