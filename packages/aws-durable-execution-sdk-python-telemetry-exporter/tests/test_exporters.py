@@ -266,6 +266,7 @@ def test_every_exporter_satisfies_the_telemetry_exporter_protocol() -> None:
         AuroraExporter,
         CloudWatchLogsExporter,
         DynamoDBExporter,
+        ElasticExporter,
         EventBridgeExporter,
         FileExporter,
         FirehoseExporter,
@@ -291,11 +292,12 @@ def test_every_exporter_satisfies_the_telemetry_exporter_protocol() -> None:
         EventBridgeExporter(client=fake),
         RedshiftExporter(database="d", workgroup_name="w", client=fake),
         OpenSearchExporter(endpoint="http://127.0.0.1:1", region="us-east-1"),
+        ElasticExporter(endpoint="http://127.0.0.1:1", api_key="k"),
         SQSExporter(queue_url="https://sqs.us-east-1.amazonaws.com/1/q", client=fake),
         HttpExporter(url="http://127.0.0.1:1/"),
         FileExporter(directory="/tmp/telemetry-protocol-check"),
     ]
-    assert len(exporters) == 13
+    assert len(exporters) == 14
     for exporter in exporters:
         assert exporter.max_record_size_bytes is None or isinstance(
             exporter.max_record_size_bytes, int

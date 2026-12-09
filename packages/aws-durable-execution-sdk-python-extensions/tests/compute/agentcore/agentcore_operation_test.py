@@ -36,6 +36,7 @@ from botocore.exceptions import ClientError
 from botocore.response import StreamingBody
 from botocore.stub import ANY, Stubber
 
+from aws_durable_execution_sdk_python_extensions.__about__ import __version__
 from aws_durable_execution_sdk_python_extensions.compute.agentcore import (
     MAX_JOB_INPUT_BYTES,
     AgentcoreConfig,
@@ -497,6 +498,17 @@ def test_default_clients_creates_one_client_per_region() -> None:
     assert clients.get("us-west-2") is first
     assert first.meta.region_name == "us-west-2"
     assert clients.get("eu-west-1") is not first
+
+
+def test_default_client_sets_user_agent() -> None:
+    clients = operation._DefaultClients()  # noqa: SLF001
+    client: Any = clients.get("us-west-2")
+    try:
+        assert client.meta.config.user_agent_extra == (
+            f"aws-durable-execution-sdk-python-extensions/{__version__} md/agentcore"
+        )
+    finally:
+        client.close()
 
 
 @pytest.mark.parametrize(

@@ -2,7 +2,7 @@
 
 > This module is experimental. Every export can change or be removed in any release.
 
-This file describes `decider` and `llm` in `aws_durable_execution_sdk_python_extensions.ai`. The exports match `@aws/durable-execution-sdk-js-extras/ai`.
+This file describes `decider` and `llm` in `aws_durable_execution_sdk_python_extensions.ai`. The exports match `@aws/durable-execution-sdk-js-extensions/ai`. For a quick start, see the [AI section of the package README](../README.md#ai-quick-start).
 
 ```python
 from aws_durable_execution_sdk_python.context import DurableContext
@@ -23,6 +23,99 @@ def handler(ticket: dict, context: DurableContext) -> dict:
 ```
 
 The first argument of each call is the context that the call runs in. Inside a child context or a `map` item, pass that context. Create `decide` and `model` once, when the module loads.
+
+## Configuration
+
+### `decider()` arguments
+
+`decider()` takes only keyword arguments:
+
+| Argument | Default | Meaning |
+|---|---|---|
+| `endpoint` | `STRANDS_DECIDER_ENDPOINT` when neither `endpoint` nor `transport` is set | Full URL of the model's `POST /v1/systemone` route. It must be an absolute `http:` or `https:` URL with a host name, and must not contain a user name or password. `decider()` raises `TypeError` for any other value. |
+| `headers` | `None` | Extra HTTP headers for `endpoint`, such as authorization. They are not used with `transport`. |
+| `transport` | `None` | Callable that sends one request. It replaces `endpoint` and `headers`. Use an AWS transport or your own callable. |
+| `model` | `"strands-decider-latest"` | Value of the request's `model` field. |
+| `threshold` | `0.5` | Probability at or above which `check` and `label` answer yes. |
+| `retry_strategy` | The SDK's default step retry strategy | Retry strategy for every operation from this factory. |
+
+The AWS transports are:
+
+| Transport | Arguments | boto3 client |
+|---|---|---|
+| `agentcore_transport(runtime_arn, *, qualifier=None, client=None)` | `runtime_arn` is required. `qualifier` names a runtime endpoint. | `bedrock-agentcore` |
+| `sagemaker_transport(endpoint_name, *, client=None)` | `endpoint_name` is required. | `sagemaker-runtime` |
+| `lambda_transport(function_name, *, qualifier=None, client=None)` | `function_name` is required. `qualifier` is a version or alias. The default is `$LATEST`. | `lambda` |
+
+Each `client` replaces the default boto3 client, for example to set a Region or to pass a test fake.
+
+A custom `DeciderTransport` is a callable that takes a `DeciderRequest` dict (`model`, `state`, `questions`) and returns the model's JSON reply:
+
+```python
+import json
+import urllib.request
+
+from aws_durable_execution_sdk_python_extensions.ai import DeciderRequest, decider
+
+
+def my_transport(request: DeciderRequest) -> object:
+    body = json.dumps(request).encode()
+    req = urllib.request.Request(
+        "https://decider.example.com/v1/systemone",
+        data=body,
+        headers={"content-type": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=30) as response:
+        return json.load(response)
+
+
+decide = decider(transport=my_transport)
+```
+
+The step calls the transport directly and sets no deadline of its own. So a transport that can hang needs its own timeout.
+
+### `llm()` arguments
+
+`llm(transport=None, *, max_tokens=1024, retry_strategy=None)` takes:
+
+| Argument | Default | Meaning |
+|---|---|---|
+| `transport` | `bedrock_transport()` | Callable that sends one request to the model. It is the only positional argument. |
+| `max_tokens` | `1024` | Reply limit in tokens for every `ask` call from this factory. |
+| `retry_strategy` | The SDK's default step retry strategy | Retry strategy for `ask`. |
+
+`bedrock_transport(config=None)` takes a `BedrockConfig`:
+
+| Field | Default | Meaning |
+|---|---|---|
+| `model_id` | `DEFAULT_LLM_MODEL_ID` | Bedrock model ID or inference profile ID. The model must be available in the function's Region and account. |
+| `client` | A boto3 `bedrock-runtime` client | Client for Converse. Pass one to set a Region or a test fake. |
+| `temperature` | `None`, not sent | Sampling temperature. Some newer models reject it. |
+| `system` | `None` | Extra instructions appended to the built-in system prompt of `ask`. |
+| `guardrail` | `None` | `BedrockGuardrail(identifier=..., version=...)` for a Bedrock guardrail. |
+
+A custom `LlmTransport` takes an `LlmRequest` (`system`, `prompt`, `max_tokens`) and returns an `LlmReply` (`text`, `stop_reason`). See [A model that is not on Bedrock](#a-model-that-is-not-on-bedrock).
+
+### Arguments for one call
+
+Every operation takes a keyword-only `name`:
+
+| Argument | Default | Meaning |
+|---|---|---|
+| `name` | `decider.<operation>` or `llm.ask` | Durable step name. Changing it on an existing call breaks executions in flight. |
+
+`ask` also takes a keyword-only `max_tokens`:
+
+| Argument | Default | Meaning |
+|---|---|---|
+| `max_tokens` | The factory's `max_tokens` | Reply limit for this call. |
+
+### Examples
+
+The examples package has no AI example yet. These show working calls:
+
+- [The quick start above](#ai-operations-reference) and the [README quick start](../README.md#ai-quick-start).
+- [`decider` tests](../tests/ai/decider_test.py), [`llm` tests](../tests/ai/llm_test.py), and [transport tests](../tests/ai/transports_test.py), which run every operation with fake transports and fake clients. See [Testing](#testing).
 
 ## `decider()`
 
@@ -46,7 +139,7 @@ Every host takes the same request, so only the way the call is sent changes. Pas
 | Any server, such as `strands-decider serve` | `endpoint="https://.../v1/systemone"` | none, plain HTTP | none |
 | Amazon SageMaker real-time endpoint | `transport=sagemaker_transport(endpoint_name)` | `InvokeEndpoint` | `sagemaker:InvokeEndpoint` on the endpoint |
 | AWS Lambda function | `transport=lambda_transport(function_name, qualifier=...)` | `Invoke`, with the request as the event | `lambda:InvokeFunction` on the function |
-| Amazon Bedrock AgentCore Runtime | `transport=agentcore_transport(runtime_arn)` | `InvokeAgentRuntime` | `bedrock-agentcore:InvokeAgentRuntime` on the runtime |
+| Amazon Bedrock AgentCore Runtime | `transport=agentcore_transport(runtime_arn)` | `InvokeAgentRuntime` | `bedrock-agentcore:InvokeAgentRuntime` on the runtime ARN and on `<runtime ARN>/runtime-endpoint/*`, or on the endpoint that `qualifier` names |
 | Anything else | `transport=your_callable` | yours | yours |
 
 The [Strands Decider repository](https://github.com/strands-labs/strands-decider/tree/main/deploy) has CDK stacks that deploy the model to SageMaker and to Lambda.
@@ -74,7 +167,7 @@ on_a_server = decider(
 ```
 
 - A `transport` takes precedence. When it is set, `endpoint` and `headers` are not used. Without either, `decider()` uses the `STRANDS_DECIDER_ENDPOINT` environment variable. It raises `TypeError` when that is not set, because it then has nowhere to send the request.
-- The AWS transports use boto3, which this package already depends on. They sign the call with the function's credentials. Each one takes `client=` to replace the default boto3 client, for example to set a Region.
+- The AWS transports use boto3, which this package already depends on. They sign the call with the function's credentials. Each one takes `client=` to replace the default boto3 client, for example to set a Region. A client that you pass is used as it is and keeps its own user agent.
 - A transport is any callable that takes a `DeciderRequest` dict and returns the JSON reply. An exception it raises goes to the step retry strategy. The step calls it directly, so a transport that can hang needs its own timeout.
 - On SageMaker and AgentCore Runtime, the call reaches the server's `POST /invocations` route. The Strands Decider server answers that route like `/v1/systemone`. The 0.2.0 release on PyPI has no `/invocations` route, so deploy a later version.
 - On SageMaker, an HTTP error from the server becomes a `DeciderError` with the server's status.
@@ -83,19 +176,57 @@ on_a_server = decider(
 
 ## `llm()`
 
-```python
-from aws_durable_execution_sdk_python_extensions.ai import BedrockCallOptions, BedrockConfig, llm
+`llm()` sends each request through a transport. The default is `bedrock_transport()`.
 
-model = llm(BedrockConfig(model_id="global.anthropic.claude-sonnet-5-5", max_tokens=2048))
-short = model.ask(context, "Summarize.", text, bedrock=BedrockCallOptions(max_tokens=100))
+| Operation | Returns |
+|---|---|
+| `ask(context, question, input=None, *, name=None, max_tokens=None)` | The model's reply as a `str`. `input` is optional, so `model.ask(context, "question")` works. |
+
+```python
+from aws_durable_execution_sdk_python_extensions.ai import BedrockConfig, bedrock_transport, llm
+
+model = llm(
+    bedrock_transport(BedrockConfig(model_id="global.anthropic.claude-sonnet-5-5")),
+    max_tokens=2048,
+)
+short = model.ask(context, "Summarize.", text, max_tokens=100)
 ```
 
-- The default model is Claude Haiku 5.5 (`global.anthropic.claude-haiku-5-5`, exported as `DEFAULT_LLM_MODEL_ID`). Bedrock has no alias that follows the newest model of a family. So the default is pinned, and a later release moves it to a newer model. Set `model_id` to keep one model.
-- `llm()` takes one destination. This release supports `BedrockConfig` only.
-- `ask` sends a temperature only when you set one, because some newer models, such as Claude Haiku 5.5, reject it.
-- `system` adds your own instructions after the built-in system prompt. `guardrail=BedrockGuardrail(identifier=..., version=...)` applies a Bedrock guardrail. `client` replaces the default `bedrock-runtime` client.
-- `bedrock=BedrockCallOptions(...)` changes `model_id`, `temperature`, or `max_tokens` for one call.
+- `max_tokens=` sets the reply limit, 1024 by default. Pass `max_tokens=` to `ask` to change it for one call.
+- For another model, create another `llm()` with its own transport.
 - `ask` sends the input inside `<input>` tags, and its system prompt says that the input is data, not instructions. An instruction in the input can still change the reply. So do not use a reply alone to authorize an action.
+
+### `bedrock_transport()`
+
+- The default model is Claude Haiku 5.5 (`global.anthropic.claude-haiku-5-5`, exported as `DEFAULT_LLM_MODEL_ID`). Bedrock has no alias that follows the newest model of a family. So the default is pinned, and a later release moves it to a newer model. Set `model_id` to keep one model.
+- It sends a temperature only when you set `temperature`, because some newer models, such as Claude Haiku 5.5, reject it.
+- `system` adds your own instructions after the built-in system prompt. `guardrail=BedrockGuardrail(identifier=..., version=...)` applies a Bedrock guardrail. `client` replaces the default `bedrock-runtime` client, for example to set a Region. A client that you pass is used as it is and keeps its own user agent.
+- Converse's `end_turn` and `stop_sequence` become `"end"`. Other stop reasons pass through, and a reply with none has `stop_reason=None`.
+
+### A model that is not on Bedrock
+
+Pass your own transport: a function that takes an `LlmRequest` and returns an `LlmReply`.
+
+```python
+from aws_durable_execution_sdk_python_extensions.ai import LlmReply, LlmRequest, llm
+
+
+# Your host's stop reasons, mapped to the ones that ask checks.
+STOP = {"stop": "end", "length": "max_tokens"}
+
+
+def my_transport(request: LlmRequest) -> LlmReply:
+    reply = call_my_model(request.system, request.prompt, request.max_tokens)
+    return LlmReply(text=reply.text, stop_reason=STOP.get(reply.finish_reason, reply.finish_reason))
+
+
+model = llm(my_transport, max_tokens=512)
+```
+
+- `ask` builds `system` and `prompt` for you. The input is inside `<input>` tags, and the system prompt says it is data. Send both as they are.
+- Return `stop_reason="end"` for a complete reply. `"max_tokens"` raises `LlmMaxTokensError`. Any other value, or `None`, raises `LlmStoppedError`, and the text is not checkpointed. A transport that forwards a raw stop reason must map a complete reply, such as `end_turn`, to `"end"`, and a reply cut at the token limit, such as `length`, to `"max_tokens"`.
+- `request.max_tokens` is the limit from `llm()` or from the call.
+- Raise an exception to fail the attempt.
 
 ## Model limits
 
@@ -113,21 +244,21 @@ The operations do not check their arguments before the step. The step sends them
 ## What a call does
 
 1. One step sends one request. The step is named `decider.<operation>` or `llm.ask`. Pass `name=` to rename it. Renaming an existing call breaks executions in flight.
-2. The step has a subtype from `AiOperationSubType`: `DeciderCheck`, `DeciderClassify`, `DeciderLabel`, `DeciderScore`, or `LlmAsk`. The values match the JavaScript SDK.
+2. The step has a subtype from `AiOperationSubType`, a string enum exported from `ai`: `DECIDER_CHECK` (`DeciderCheck`), `DECIDER_CLASSIFY` (`DeciderClassify`), `DECIDER_LABEL` (`DeciderLabel`), `DECIDER_SCORE` (`DeciderScore`), or `LLM_ASK` (`LlmAsk`). The values match the JavaScript SDK.
 3. The step calls the transport or boto3 directly. It sets no deadline of its own.
 4. The step checks the model's reply. A reply that is not usable fails the attempt with an error from the table below.
 5. The step result is the answer, checkpointed as plain JSON. The input is not checkpointed. A replay returns the answer and does not call the model.
 
 ## Errors and retries
 
-Every error class extends `AiError`, which extends the SDK's `DurableOperationError`. The call raises the class that the step's last attempt raised, on the first run and on replay. Its `status` or `stop_reason` is stored in the error's `data`, so it survives replay. A step that fails with any other error, such as an AWS access-denied error, raises the SDK's `StepError`.
+Every error class extends `AiError`, which extends the SDK's `DurableOperationError`. The call raises the class that the step's last attempt raised, on the first run and on replay. Its `status` or `stop_reason` is stored in the error's `data`, so it survives replay. A step that fails with any other error, such as an AWS access-denied error, raises the SDK's `StepError`. A call inside your own child context, or inside a `map` or `parallel` item, reaches the code around that context as the SDK's `ChildContextError`. Its `__cause__` is the AI error, so `except AiError` outside that context does not catch it.
 
 | Error | When |
 |---|---|
-| `DeciderError` | The decision model cannot be reached, or answers with an error. `status` is the HTTP status, or `None` when it did not answer. |
+| `DeciderError` | With `endpoint`, the decision model cannot be reached, its body cannot be read, or it answers with an HTTP error. With an AWS transport, the model host reports an error: a SageMaker `ModelError`, an AgentCore Runtime HTTP error, or a Lambda function error. A refused input is status 422. `status` is the HTTP status, or `None` when there is none. A failed boto3 call itself, such as a connection error or access denied, is not converted and raises `StepError`. |
 | `DeciderInvalidResponseError` | The decision model's reply is not JSON, has no answers, has the wrong type, has a number that is not finite, has a probability outside 0 to 1 or a score outside the scale (by more than 0.01), or names a choice that is not one of the options |
 | `LlmMaxTokensError` | The `ask` reply stops at `max_tokens`. A retry with the same limit stops at the same place. |
-| `LlmStoppedError` | The `ask` reply stops for another reason, such as a guardrail that intervened, or has no `stopReason`. `stop_reason` says why, or is `None` when the reply had none. |
+| `LlmStoppedError` | The `ask` reply stops for another reason, such as a guardrail that intervened, or has no stop reason (`stop_reason=None`). `stop_reason` says why, or is `None` when the reply had none. |
 
 The step uses the SDK's default step retry strategy, as `context.step` does. Pass `retry_strategy=` to `decider()` or `llm()` to replace it. A custom strategy can read `DeciderError.status` and `LlmStoppedError.stop_reason`. For example, it can stop on status 422, `LlmMaxTokensError`, and `DeciderInvalidResponseError`, because they repeat.
 
@@ -135,10 +266,11 @@ The step uses the SDK's default step retry strategy, as `context.step` does. Pas
 
 | Call | The function's role needs |
 |---|---|
-| `ask` | `bedrock:InvokeModel` on the model, and on the inference profile when the model ID names one. A guardrail also needs `bedrock:ApplyGuardrail`. |
+| `ask` with `bedrock_transport()` (the default) | `bedrock:InvokeModel` on the model, and on the inference profile when the model ID names one. A guardrail also needs `bedrock:ApplyGuardrail`. |
+| `ask` with your own transport | No AWS permission, beyond what your transport calls |
 | `decider()` with an AWS transport | The permission in the [Where the model runs](#where-the-model-runs) table |
 | `decider()` with `endpoint` or your own transport | No AWS permission |
 
 ## Testing
 
-Pass a callable as `transport` to `decider()`, or a fake client as `client=` to an AWS transport or to `BedrockConfig`. The local test runner then runs a handler without AWS credentials or a model server.
+Pass a callable as `transport` to `decider()` or `llm()`, or a fake client as `client=` to an AWS transport or to the `BedrockConfig` of `bedrock_transport()`. The local test runner then runs a handler without AWS credentials or a model server.

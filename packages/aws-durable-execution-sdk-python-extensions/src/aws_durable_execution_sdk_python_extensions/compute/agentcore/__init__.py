@@ -5,7 +5,7 @@
 
 This module is experimental. Its API can change in any release.
 
-The exports match ``@aws/durable-execution-sdk-js-extras/compute/agentcore``.
+The exports match ``@aws/durable-execution-sdk-js-extensions/compute/agentcore``.
 """
 
 from aws_durable_execution_sdk_python_extensions.compute.agentcore.config import (
