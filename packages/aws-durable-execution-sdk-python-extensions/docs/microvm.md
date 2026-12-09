@@ -589,6 +589,7 @@ The MicroVM operations handle the network, the service, and the worker lifecycle
 ### Custom clients and tests
 
 1. A `client` that you pass must behave as a boto3 `lambda-microvms` client.
+   - It is used as it is and keeps its own user agent.
    - It returns outputs in the boto3 shape, with `ResponseMetadata`. A `RunMicrovm` output without `microvmId`, or without `endpoint` for HTTP delivery, fails the launch with `MicrovmLaunchError`. An output without `ResponseMetadata.RequestId` gives error messages without a request ID.
    - It raises botocore `ClientError` with a `response` that holds `Error.Code` and `ResponseMetadata.HTTPStatusCode`. The default strategy reads both. It fails the step at once for an error of any other class, unless the error is a timeout or a connection failure.
    - It keeps client retries on, such as the 3 attempts in botocore's standard retry mode of the default client. With client retries turned off, each throttle or server error ends the step attempt. The step retry strategy then allows 5 attempts in all, with 2 to 16 seconds between them. So a short burst of throttling can use up the 5 attempts and fail the step.

@@ -571,7 +571,8 @@ def test_creates_a_default_client_per_job_and_closes_it(
 ) -> None:
     created: list[Any] = []
 
-    def create_client(region: str) -> Any:
+    def create_client(region: str, *, feature: str = "microvm") -> Any:
+        assert feature == "microvm"
         client = fake_client()
         created.append(client)
         return client
