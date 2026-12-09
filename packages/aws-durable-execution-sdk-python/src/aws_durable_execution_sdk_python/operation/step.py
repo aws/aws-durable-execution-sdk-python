@@ -9,6 +9,7 @@ from botocore.exceptions import ClientError
 
 from aws_durable_execution_sdk_python.config import (
     StepConfig,
+    StepPauseInfo,
     StepSemantics,
 )
 from aws_durable_execution_sdk_python.exceptions import (
@@ -406,6 +407,8 @@ class StepOperationExecutor(OperationExecutor[T]):
             )
 
             if paused:
+                if self.config.on_pause is not None:
+                    self._call_on_pause(self.config.on_pause, error, retry_attempt + 1)
                 # Suspend without a resume time. The next attempt runs after
                 # the execution is resumed, in a new invocation.
                 suspend_with_optional_resume_delay(
@@ -476,6 +479,37 @@ class StepOperationExecutor(OperationExecutor[T]):
                 hint,
             )
             return False
+
+    def _call_on_pause(
+        self,
+        on_pause: Callable[[StepPauseInfo], None],
+        error: Exception,
+        attempt: int,
+    ) -> None:
+        """Call StepConfig.on_pause after a successful pause.
+
+        An error from on_pause is logged. The execution stays paused.
+        """
+        try:
+            on_pause(
+                StepPauseInfo(
+                    durable_execution_arn=self.state.durable_execution_arn,
+                    step_id=self.operation_identifier.operation_id,
+                    step_name=self.operation_identifier.name,
+                    attempt=attempt,
+                    error=error,
+                )
+            )
+        except Exception as e:  # noqa: BLE001 - the execution is already paused
+            self.context_logger.warning(
+                "on_pause raised after the execution paused on attempt %s of "
+                "step %s. The execution stays paused. Error: %s: %s",
+                attempt,
+                self.operation_identifier.name
+                or self.operation_identifier.operation_id,
+                type(e).__name__,
+                e,
+            )
 
 
 def _pause_error_name(error: Exception) -> str:

@@ -1,7 +1,8 @@
 # MicroVM operations: reference
 
-This file describes in detail what `microvm` and `microvm_session` do.
-The [README](../README.md) shows how to use them.
+> **Experimental.** Every API in this module is experimental. It can change or be removed in any release.
+
+This file describes in detail what `microvm` and `microvm_session` in `aws_durable_execution_sdk_python_extensions.compute.microvm` do. For a quick start, see the [MicroVM section of the package README](../README.md#microvm-quick-start).
 
 ## `microvm`: run a job in an AWS Lambda MicroVM
 
@@ -32,11 +33,93 @@ The first argument is the context that the call runs in. Inside a child context 
 
 The code in the MicroVM receives the job and reports its result. The worker package [`aws-durable-execution-sdk-python-compute-worker`](../../aws-durable-execution-sdk-python-compute-worker) does this, and so does the JavaScript worker. The job document is the same in every SDK language.
 
+### Which operation to use
+
+- One job: use `microvm`.
+- Several jobs that share one MicroVM's files and processes: use `microvm_session` (below).
+
+### Configuration
+
+The calls have these shapes. The arguments after `name` are keyword-only:
+
+```text
+microvm(context, name, *, job_input, config: MicrovmConfig)
+microvm_session(context, name, *, config: MicrovmSessionConfig, handler)
+vm.invoke(context, name, *, job_input, options: MicrovmInvokeOptions)
+```
+
+Every config class is a frozen dataclass with keyword-only fields.
+
+#### Shared fields
+
+`MicrovmBaseConfig` is the common part of `MicrovmConfig` and `MicrovmSessionConfig`:
+
+| Field | Required | Default | Meaning |
+|---|---|---|---|
+| `image_identifier` | Yes | None | ARN or ID of the MicroVM image. The image must enable the `run` and `ready` hooks. |
+| `execution_role_arn` | Yes | None | IAM role that the MicroVM assumes. It must be able to complete durable callbacks. |
+| `image_version` | No | The latest active version | Image version to run. |
+| `ingress_network_connectors` | No | `NO_INGRESS` for `run` hook delivery, `ALL_INGRESS` for HTTP delivery and sessions | Ingress network connector ARNs, as a tuple. An empty tuple sends no connector. Custom connectors must allow ingress for every job that can use HTTP delivery. |
+| `egress_network_connectors` | No | `INTERNET_EGRESS` | Egress network connector ARNs, as a tuple. The MicroVM needs a route to the Lambda callback APIs. An empty tuple sends no connector. |
+| `logging` | No | The service default | The `logging` member of `RunMicrovm`. |
+| `retry_strategy` | No | `default_microvm_retry_strategy` | Retry strategy for launch, request, and terminate steps. The default allows 5 attempts. |
+| `opener` | No | An opener that ignores proxy settings and follows no redirect | `urllib.request.OpenerDirector` for HTTP delivery. Pass one with a `ProxyHandler` when the MicroVM endpoint is reachable only through a proxy. |
+| `client` | No | One boto3 `lambda-microvms` client per Region | Client for the Lambda MicroVMs API. The default has a 5-second connect timeout, a 30-second read timeout, and 3 attempts in botocore's standard retry mode. The Region comes from the durable execution ARN. |
+
+#### `MicrovmConfig`
+
+`microvm` takes the shared fields plus:
+
+| Field | Required | Default | Meaning |
+|---|---|---|---|
+| `timeout` | Yes | None | Longest time to wait for the result, from 1 second to 8 hours. |
+| `heartbeat_timeout` | No | `None`, no heartbeat timeout | Longest time between heartbeats. It must be at least 1 second. The first period starts before launch, so it must cover launch, retries, boot, and delivery. |
+| `request` | No | `None`, automatic delivery | HTTP delivery settings. The operation selects `run` hook or HTTP delivery from the input size and `request.path`. |
+
+`request` is a `MicrovmRequestConfig`:
+
+| Field | Default | Meaning |
+|---|---|---|
+| `path` | `None`, which sends to `DEFAULT_MICROVM_JOB_PATH` | Route path. Setting it selects HTTP delivery for every input size. The path must start with `/` and have no `.` or `..` segment. |
+| `port` | `None`, which uses `DEFAULT_MICROVM_PORT` (8080) | Port of the route in the MicroVM, from 1 to 65535. For `microvm`, it applies only to HTTP delivery. |
+| `retry_window` | `None`, which means 60 seconds | How long the request step retries inside one attempt, from 1 second to 10 minutes. |
+
+#### `MicrovmSessionConfig`
+
+`microvm_session` takes the shared fields plus:
+
+| Field | Required | Default | Meaning |
+|---|---|---|---|
+| `timeout` | Yes | None | Lifetime of the session's MicroVM, from 1 second to 8 hours. It does not limit the handler or its jobs. The service ends the MicroVM at this timeout plus 5 minutes, at most 8 hours. |
+| `idle_policy` | No | `None` | The `idlePolicy` member of `RunMicrovm`. A session that suspends needs all three members and `"autoResumeEnabled": True`. |
+| `auto_suspend_on_idle` | No | `False` | Whether the worker suspends the MicroVM after no job has run for `auto_suspend_idle_time`. |
+| `auto_suspend_idle_time` | No | `None`, which means `DEFAULT_AUTO_SUSPEND_IDLE_SECONDS` (60 seconds), or the session `timeout` when shorter. A session whose `timeout` is under 10 seconds then does not suspend. | Idle time before the worker suspends. It must be at least 10 seconds and at most the session `timeout`. Set it only when `auto_suspend_on_idle` is `True`. |
+
+#### `MicrovmInvokeOptions`
+
+Each `vm.invoke` takes the `MicrovmRequestConfig` fields plus:
+
+| Field | Required | Default | Meaning |
+|---|---|---|---|
+| `timeout` | Yes | None | Longest time to wait for this job, from 1 second to 8 hours. It starts before delivery and includes a resume. |
+| `heartbeat_timeout` | No | `None`, no heartbeat timeout | Longest time between heartbeats for this job. It must be at least 1 second. Set it on every job. |
+| `suspend_after` | No | `False` | Whether the durable function suspends the MicroVM after this job's result arrives. Use it only on the job before a long wait. |
+
+The session handle also exposes `microvm_id`, the ID of the session's MicroVM.
+
+### Examples
+
+- [Run one job](../../aws-durable-execution-sdk-python-examples/src/microvm/microvm_run_job.py).
+- [Run several jobs in one session](../../aws-durable-execution-sdk-python-examples/src/microvm/microvm_session.py).
+- [Suspend when idle](../../aws-durable-execution-sdk-python-examples/src/microvm/microvm_session_suspend.py).
+- [Suspend after one job and resume for a later job](../../aws-durable-execution-sdk-python-examples/src/microvm/microvm_session_suspend_after.py).
+- [The MicroVM image](../../aws-durable-execution-sdk-python-examples/microvm-image/app.py) that the examples run.
+
 ### How the job reaches the MicroVM
 
 The operation picks the delivery from the input size and the config:
 
-1. A `microvm` job goes in the `RunMicrovm` request when its `run` hook payload fits in 4,096 Unicode code points and its config sets no `request.path`. The payload holds the input, the callback ID, and a few other fields. Lambda passes the payload to the worker's `run` lifecycle hook. The MicroVM gets the `NO_INGRESS` connector, so nothing can reach it.
+1. A `microvm` job goes in the `RunMicrovm` request when its `run` hook payload fits in `MAX_RUN_HOOK_PAYLOAD_LENGTH` (4,096) Unicode code points and its config sets no `request.path`. The payload holds the input, the callback ID, and a few other fields. Lambda passes the payload to the worker's `run` lifecycle hook. The MicroVM gets the `NO_INGRESS` connector, so nothing can reach it.
 2. Every other job goes over HTTP:
    - A `microvm` job whose `run` hook payload is over 4,096 code points.
    - A `microvm` job whose config sets `request.path`, whatever its size.
@@ -91,14 +174,25 @@ The terminate step runs only when the operation sees the job's outcome. In these
 
 ### Errors
 
-Every MicroVM failure is a `MicrovmError`. Catch the base class for all of them, or a subclass for one kind:
+Every MicroVM failure is a `MicrovmError`, and every `MicrovmError` is a `ComputeError`. Catch `ComputeError` for a failure of any compute type, `MicrovmError` for every MicroVM failure, or a subclass for one kind:
+
+```text
+DurableOperationError            (core SDK)
+└── ComputeError                  (any compute type)
+    └── MicrovmError
+        ├── MicrovmLaunchError
+        ├── MicrovmDeliveryError
+        │   └── MicrovmNotRunningError
+        ├── MicrovmJobFailedError
+        └── MicrovmTimeoutError
+```
 
 | Error | When |
 |---|---|
 | `MicrovmLaunchError` | `RunMicrovm` failed after all retries, or the launch request was not valid, for example with an empty `image_identifier` or `execution_role_arn`. A MicroVM can still run the job. The list below the table says when. |
 | `MicrovmDeliveryError` | HTTP delivery failed after all retries, or the route answered a 4xx status such as 404, or a redirect, or GetMicrovm was denied (the message names the permission). A job after a suspend fails this way after its retries when the session's `idle_policy` does not set `autoResumeEnabled`. |
 | `MicrovmNotRunningError` | A `MicrovmDeliveryError`: the MicroVM is terminating, terminated, or removed. It is not retried. Any job over HTTP, from `microvm` or a session, reports it after an HTTP 502 with `x-aws-proxy-error: MICROVM_CONNECT_FAILED` or a request without an answer: the request step then calls `GetMicrovm` after each such answer, at most once per 2 seconds. The endpoint of a terminated MicroVM answers that 502, measured in us-east-1. The message names the state, the `stateReason`, and the `GetMicrovm` request ID. Any job over HTTP also reports it when `CreateMicrovmAuthToken` reports the MicroVM removed. A job in the `run` hook has no request step, so a MicroVM that ends before the job runs fails it with `MicrovmTimeoutError`. See [The state check](#the-state-check). |
-| `MicrovmJobFailedError` | The job handler in the MicroVM failed, or the MicroVM sent a result that is not valid JSON. The message includes the error type that the MicroVM reported. |
+| `MicrovmJobFailedError` | The job handler in the MicroVM failed, or the MicroVM sent a result that is not valid JSON. The message includes the error type that the MicroVM reported when that type is not `Error`. |
 | `MicrovmTimeoutError` | No result arrived within `timeout`, or no heartbeat within `heartbeat_timeout`. A MicroVM that crashed ends this way. |
 
 After `MicrovmLaunchError`, the delivery decides whether a MicroVM runs the job:
@@ -122,7 +216,7 @@ except MicrovmError:
 
 The class is the same on the first run and on every replay, so code that branches on it stays deterministic. A `microvm` call inside your own child context, or inside a `map` or `parallel` item, reaches the code around that context as the SDK's `ChildContextError`. Its `__cause__` is the MicroVM error, so check `isinstance(error.__cause__, MicrovmTimeoutError)` there. The operation raises three errors before any durable operation starts. An invalid name or config raises the SDK's `ValidationError`. An input that is not JSON-serializable raises `TypeError`. An input over `MAX_JOB_INPUT_BYTES` raises `ValueError`. `Duration` raises the same `ValidationError` for a negative value. The operation does not check `image_identifier` and `execution_role_arn` before it starts. boto3 checks them against the API model before it sends `RunMicrovm`, and the service checks them again. So an invalid value fails the launch step at once with `MicrovmLaunchError`, after the callback step.
 
-A failed AWS call keeps its request ID in the error message, in the form `<Operation> request ID: <id>.`, for example `RunMicrovm request ID: <id>.`. A support case can quote it. This applies to `RunMicrovm`, `GetMicrovm`, `CreateMicrovmAuthToken`, and `TerminateMicrovm`. The SDK checkpoints the message of a failed step, and not its `__cause__`. So the request ID is in the message, the handler sees it on the first run and on replay, and the execution history keeps it. A failed `TerminateMicrovm` call does not fail the operation. So a `TerminateMicrovm` request ID appears only in the terminate log entry and in the terminate step record. A message has no request ID when the answer carries none, for example after a connection failure. A message also has no request ID when the error is not the answer of the Lambda MicroVMs call. For example, a `client` with role-assuming credentials calls STS `AssumeRole` inside each call, and an STS error carries the request ID of STS. The operation recognizes such an error by its `operation_name`. The step raises a copy of the botocore error, of the same class, with the same `response`, and with the request ID in its message. So `default_microvm_retry_strategy` decides as before. A custom `retry_strategy` receives the error that botocore raised, without the request ID. So a strategy that matches the message, such as `create_retry_strategy(RetryStrategyConfig(retryable_errors=[...]))`, decides on the message of the service. A `ResourceNotFoundException` from `GetMicrovm` or `CreateMicrovmAuthToken` is the exception. It means that the MicroVM no longer exists. So the operation raises `MicrovmStateError` instead, and the strategy receives that error. Its `__cause__` is the botocore error. An error that the operation creates itself, such as `MicrovmStateError` or "RunMicrovm returned no microvmId", has the request ID in its message when the strategy receives it. A custom client can raise one error object for several calls. Each step message then names only its own call, and the object keeps its message.
+A failed AWS call keeps its request ID in the error message, in the form `<Operation> request ID: <id>.`, for example `RunMicrovm request ID: <id>.`. A support case can quote it. This applies to `RunMicrovm`, `GetMicrovm`, `CreateMicrovmAuthToken`, and `TerminateMicrovm`. The SDK checkpoints the message of a failed step, and not its `__cause__`. So the request ID is in the message, the handler sees it on the first run and on replay, and the execution history keeps it. A failed `TerminateMicrovm` call does not fail the operation. So a `TerminateMicrovm` request ID appears only in the terminate log entry and in the terminate step record. A message has no request ID when the answer carries none, for example after a connection failure. A message also has no request ID when the error is not the answer of the Lambda MicroVMs call. For example, a `client` with role-assuming credentials calls STS `AssumeRole` inside each call, and an STS error carries the request ID of STS. The operation recognizes such an error by its `operation_name`. The step raises a copy of the botocore error, of the same class, with the same `response`, and with the request ID in its message. So `default_microvm_retry_strategy` decides as before. A custom `retry_strategy` receives the error that botocore raised, without the request ID. So a strategy that matches the message, such as `create_retry_strategy(RetryStrategyConfig(retryable_errors=[...]))`, decides on the message of the service. A `ResourceNotFoundException` from `GetMicrovm` or `CreateMicrovmAuthToken` is the exception. It means that the MicroVM no longer exists. So the operation raises `MicrovmStateError` instead, and the strategy receives that error. A custom strategy imports it from `aws_durable_execution_sdk_python_extensions.compute.microvm.lifecycle`. Its `__cause__` is the botocore error. An error that the operation creates itself, such as `MicrovmStateError` or "RunMicrovm returned no microvmId", has the request ID in its message when the strategy receives it. A custom client can raise one error object for several calls. Each step message then names only its own call, and the object keeps its message.
 
 When the error escapes the handler, the execution's error type is the class's fully-qualified name, such as `aws_durable_execution_sdk_python_extensions.compute.microvm.errors.MicrovmJobFailedError`. The SDK uses that name to rebuild the class on replay. The JavaScript operation reports the short name, `MicrovmJobFailedError`. So a rule that matches the error type of both SDKs, such as a Step Functions `Catch` or a metric filter, must match both forms. For example, match on the suffix.
 
@@ -131,9 +225,26 @@ When the error escapes the handler, the execution's error type is the class's fu
 A step retry costs one durable operation and one more Lambda invocation. Most failures here are short, so the steps retry in two tiers:
 
 1. **Inside one step attempt.** The boto3 client retries throttling and server errors of `RunMicrovm`, `CreateMicrovmAuthToken`, and `TerminateMicrovm`. The request step retries the POST itself: connection errors, timeouts, 429, and 5xx, with a delay from 250 milliseconds to 4 seconds. It retries one 401 or 403 with a new auth token. The endpoint answers this way until the MicroVM's `run` hook returns. This tier ends after `retry_window`, or 10 seconds before the invocation times out, whichever comes first.
-2. **The step retry strategy.** When the first tier gives up, the step retries after a longer delay, outside the invocation. `default_microvm_retry_strategy` is the default, unless the config sets `retry_strategy`. It retries throttling, server errors, connection failures, timeouts, and the end of the first tier, for at most 5 attempts, with a delay of 2, 4, 8, and 16 seconds. Every other error, such as `ValidationException`, `AccessDeniedException`, or `InsufficientCapacityException`, fails the step at once.
+2. **The step retry strategy.** When the first tier gives up, the step retries after a longer delay, outside the invocation. `default_microvm_retry_strategy` is the default, unless the config sets `retry_strategy`. It retries for at most 5 attempts, with a delay of 2, 4, 8, and 16 seconds. It retries these errors:
+
+- A service error whose code is `ThrottlingException`, `TooManyRequestsException`, `InternalServerException`, `ServiceException`, `ServiceUnavailableException`, `ConflictException` (another transition of the same MicroVM is in progress), `RequestTimeout`, `RequestTimeoutException`, or `PriorRequestNotComplete`.
+- A service error with HTTP status 429, or 500 and above, except `InsufficientCapacityException`.
+- A connection failure or a timeout, including botocore's connection and HTTP client errors.
+- `MicrovmEndpointUnavailableError` and `MicrovmRequestUnauthorizedError` from the request step.
+
+Every other error, such as `ValidationException`, `AccessDeniedException`, or `InsufficientCapacityException`, fails the step at once.
 
 A route that answers another 4xx status fails the operation without a retry, with `MicrovmDeliveryError`. So does a redirect, 3xx. The operation does not follow redirects. The execution history stores the error message. A query in the `Location` can hold a secret. So the message names the path, and the status of a 3xx answer. It omits the `Location`, and the URL that a followed redirect reached. Set the path that the route serves, for example with its trailing slash. The JavaScript operation also fails every 3xx at once, with `MicrovmDeliveryError`.
+
+Inside the request step, a custom `retry_strategy` sees these errors. When the step fails, the caller gets `MicrovmDeliveryError` or `MicrovmNotRunningError`.
+
+| Error | Import from | When | Default strategy |
+|---|---|---|---|
+| `MicrovmRequestRejectedError` | `compute.microvm` | The route answered a 4xx status other than 401, 403, or 429, or a redirect. | Not retried |
+| `MicrovmRequestUnauthorizedError` | `compute.microvm` | The route answered 401 or 403 after a new auth token. | Retried |
+| `MicrovmEndpointUnavailableError` | `compute.microvm` | The first retry tier ended without an accepted request, or the invocation had too little time left. | Retried |
+| `MicrovmStateError` | `compute.microvm.lifecycle` | The MicroVM is terminating, terminated, or removed. See [The state check](#the-state-check). | Not retried |
+| `MicrovmPermissionDeniedError` | `compute.microvm.lifecycle` | `GetMicrovm` was denied in the state check. The message names the permission. | Not retried |
 
 The POST ignores the proxy settings in the environment, as the JavaScript SDK's `fetch` does. boto3 reads `HTTPS_PROXY`. So in a network that reaches the MicroVM endpoint only through a proxy, the launch succeeds and every POST fails. Pass an `opener` in the config for that network, for example `urllib.request.build_opener(urllib.request.ProxyHandler({"https": "http://proxy.internal:3128"}))`. When an opener follows a redirect, the delivery still fails at once with `MicrovmDeliveryError`. The followed request carries no auth token, because the operation adds its headers as unredirected headers.
 
@@ -141,13 +252,14 @@ The 10-second reserve keeps time for the step to record its failure. A Lambda ti
 
 ### Defaults and limits
 
-- `timeout` must be between 1 second and 8 hours, because a MicroVM lives at most 8 hours. The MicroVM's `maximumDurationInSeconds` is `timeout` plus 5 minutes, at most 8 hours. So a timeout above 7 hours 55 minutes leaves the MicroVM less than 5 minutes beyond the callback's timeout.
+- `timeout` must be between 1 second and 8 hours, because a MicroVM lives at most 8 hours (`MAX_MICROVM_DURATION_SECONDS`, 28,800). The MicroVM's `maximumDurationInSeconds` is `timeout` plus 5 minutes, at most 8 hours. So a timeout above 7 hours 55 minutes leaves the MicroVM less than 5 minutes beyond the callback's timeout.
 - `job_input` is sent as JSON. So the MicroVM receives what `json.dumps` writes: a tuple arrives as a list, and a dict key that is not a string arrives as a string.
 - The worker accepts a job request body of at most 6 MiB. The body holds the JSON of `job_input` and a few job fields. The job fields take less than 3 KiB. So `job_input` can be at most `MAX_JOB_INPUT_BYTES`, 6 MiB minus 8 KiB, as UTF-8 JSON. A larger input raises `ValueError` from `microvm` or `vm.invoke` before any durable operation starts.
 - The MicroVM gets the `INTERNET_EGRESS` connector, because it needs egress to reach the Lambda callback APIs. For ingress, it gets `NO_INGRESS` with `run` hook delivery and `ALL_INGRESS` with HTTP delivery. If you set `ingress_network_connectors`, allow ingress for every job that goes over HTTP. A `microvm` job goes over HTTP when its `run` hook payload is over 4,096 code points, or when its config sets `request.path`. Every session job goes over HTTP. An empty tuple sends no connector.
 - `heartbeat_timeout` starts when the callback is created, before the launch. The worker sends its first heartbeat when the job arrives. So the first period must cover the launch, the boot, and, for HTTP delivery, the request step, each with its retries. A throttled launch can take several minutes, and the request step retries for up to `retry_window` in each attempt. With a shorter heartbeat timeout, the operation fails with `MicrovmTimeoutError` before the MicroVM sends its first heartbeat.
 - The request step needs at least 11 seconds left in the invocation when it starts. It keeps a 10-second reserve before the invocation times out, and it starts a call only with at least 1 second left before the reserve. The launch step can run earlier in the same invocation, so the function timeout must cover it too. A function timeout of `retry_window` plus 11 seconds, 71 seconds by default, leaves the first retry tier about its whole window. With less than 11 seconds left, every attempt fails with `MicrovmEndpointUnavailableError`, and the message of the final `MicrovmDeliveryError` names the function timeout. The Lambda default timeout is 3 seconds. With it, `microvm` runs small jobs in the `run` hook and fails every job that goes over HTTP: a job too large for the hook, and a job with `request.path`.
-- The Region comes from the durable execution ARN, or from `AWS_REGION`.
+- The Region comes from the durable execution ARN, or from `AWS_REGION`. When neither has a Region, the call raises `ValidationError` before any durable operation starts.
+- `microvm` sets no idle policy. The idle policy counts only inbound endpoint traffic. A job receives none after its delivery, so an idle policy would suspend the MicroVM during the job. A session sets `idle_policy` only when you pass one.
 - Without a `client`, the operation creates one `lambda-microvms` client per Region, on first use. It has a 5-second connect timeout, a 30-second read timeout, and 3 attempts in botocore's standard retry mode. So one launch or terminate attempt takes at most about 2 minutes. A call that runs past the function's timeout records no outcome for its step attempt, and the step runs again. The launch is idempotent through its client token, so it is repeated, not doubled.
 
 ### Permissions
@@ -159,10 +271,27 @@ The function's execution role needs:
 - `lambda:PassNetworkConnector` on the connectors that the MicroVM uses. `RunMicrovm` authorizes each connector separately. With the defaults, that is `arn:aws:lambda:<region>:aws:network-connector:aws-network-connector:*`.
 - `iam:PassRole` on the MicroVM execution role.
 - `lambda:GetMicrovm`, for HTTP delivery, from `microvm` and from a session. A job over HTTP checks the MicroVM state after an HTTP 502 with `x-aws-proxy-error: MICROVM_CONNECT_FAILED` or a request without an answer. Without `lambda:GetMicrovm`, a job whose request gets that answer, or no answer, fails at once with `MicrovmDeliveryError`, and the message names `lambda:GetMicrovm`. A role without `lambda:GetMicrovm` fails a job whose request gets no answer, even when the MicroVM runs, for example a worker that takes more than 10 seconds to listen. See [The state check](#the-state-check).
+- `lambda:SuspendMicrovm` on the MicroVM image, for a session job with `suspend_after`. The function calls it after the job. See [Suspending after a job](#suspending-after-a-job).
 
 The function's role does not need `lambda:ResumeMicrovm`. The SDK does not resume a MicroVM. The service resumes it on the next request.
 
-The MicroVM execution role (`execution_role_arn`) needs `lambda:SendDurableExecutionCallbackSuccess`, `lambda:SendDurableExecutionCallbackFailure`, and `lambda:SendDurableExecutionCallbackHeartbeat` on the function ARN (`arn:aws:lambda:<region>:<account>:function:<name>:*`).
+The MicroVM execution role (`execution_role_arn`) needs `lambda:SendDurableExecutionCallbackSuccess`, `lambda:SendDurableExecutionCallbackFailure`, and `lambda:SendDurableExecutionCallbackHeartbeat` on the function ARN (`arn:aws:lambda:<region>:<account>:function:<name>:*`). For a session with `auto_suspend_on_idle`, it also needs `lambda:SuspendMicrovm` on the MicroVM image. See [Suspending an idle MicroVM](#suspending-an-idle-microvm).
+
+### The contract with the code in the MicroVM
+
+[`aws-durable-execution-sdk-python-compute-worker`](../../aws-durable-execution-sdk-python-compute-worker) implements this contract. Use it, or implement the steps below yourself. The job documents are the same in every SDK language, so the JavaScript worker also works.
+
+The image must enable the `run` lifecycle hook. The service then also requires the `ready` image hook. With `run` hook delivery, the `run` hook body carries a `runHookPayload` JSON string with `version`, `region`, and the `job`. With HTTP delivery, the job arrives as the body of a POST to `DEFAULT_MICROVM_JOB_PATH` (`/durable-execution/v1/job`), or to `request.path` when you set one. That body has the job fields at the top level, with `version`, `region`, and an optional `microvmId`. The worker reference describes both [job documents](../../aws-durable-execution-sdk-python-compute-worker/docs/worker.md#the-job-documents).
+
+The code in the MicroVM must:
+
+1. Return HTTP 200 from the `run` hook within the hook timeout, at most 60 seconds. A failed or timed-out `run` hook can send the MicroVM straight to `TERMINATING`.
+2. Answer a job request with a 2xx status at once, and run the job in the background. Ignore a second request for a callback ID that it already ran.
+3. Run a job request without waiting for the `run` hook. The endpoint can accept requests before Lambda sends the hook. So the job request body carries the MicroVM ID too.
+4. Ignore fields that it does not know, in the job request and in the `run` hook payload.
+5. Create its AWS clients after the `run` hook or the first job request arrives, not at image build. Lambda snapshots the running process at build time, and every MicroVM from the image shares that state.
+6. When `heartbeatTimeoutSeconds` is set, call `SendDurableExecutionCallbackHeartbeat` more often than that interval, for example every third of it.
+7. When the job ends, call `SendDurableExecutionCallbackSuccess` with a JSON result of at most 256 KB, or `SendDurableExecutionCallbackFailure` with an error.
 
 ## `microvm_session`: run several jobs in one MicroVM
 
@@ -205,7 +334,10 @@ def pipeline(vm: MicrovmSession, ctx: DurableContext) -> Any:
         ctx,
         "test",
         job_input=build,
-        options=MicrovmInvokeOptions(timeout=Duration.from_minutes(10)),
+        options=MicrovmInvokeOptions(
+            timeout=Duration.from_minutes(10),
+            heartbeat_timeout=Duration.from_minutes(2),
+        ),
     )
 
 
@@ -301,7 +433,7 @@ The worker must support `auto_suspend_on_idle`. The JavaScript worker [`@aws/dur
 
 ### Suspending after a job
 
-`MicrovmInvokeOptions(suspend_after=True)` makes the durable function suspend the MicroVM after this job. It is an option of one job, not of the session. `microvm` raises `ValidationError` for it, because `microvm` terminates its MicroVM after its one job. A value that is not a `bool` raises `ValidationError` too, before the job's durable operations start.
+`MicrovmInvokeOptions(suspend_after=True)` makes the durable function suspend the MicroVM after this job. It is an option of one job, not of the session. `MicrovmConfig` has no `suspend_after` field, because `microvm` terminates its MicroVM after its one job. Only `vm.invoke` takes it. A `MicrovmInvokeOptions` with `suspend_after=True` passed as `MicrovmConfig.request` raises `ValidationError`. A value that is not a `bool` raises `ValidationError` too, before the job's durable operations start.
 
 ```python
 build = vm.invoke(
@@ -338,7 +470,7 @@ The setting works with or without `auto_suspend_on_idle`. With both, the functio
 
 The call is not a durable operation, so these rules are yours to follow. The session adds no guard for them:
 
-1. Do not use it on a job that runs next to other jobs of the session (`map`, `parallel`, promise combinators). Those jobs freeze until a later request makes the service resume the MicroVM, and can hit their heartbeat timeout.
+1. Do not use it on a job that runs next to other jobs of the session (`map`, `parallel`). Those jobs freeze until a later request makes the service resume the MicroVM, and can hit their heartbeat timeout.
 2. The suspend runs inside the job's child context, so it follows the child context replay rules. A result larger than the child context checkpoint limit makes the child context run again on replay, and each run suspends again.
 3. A retry after the Lambda invocation fails can send the suspend again. The invocation can also end while the call runs, when other operations wait. The call is then sent again. Suspending a suspended MicroVM succeeds.
 4. Adding or removing `suspend_after` changes what the session does on replay. Change it only through a new function version.
@@ -373,13 +505,13 @@ Every job over HTTP, of a session or of `microvm`, checks the MicroVM state afte
 
 ### Session permissions
 
-A session needs the permissions of `microvm` with HTTP delivery: `lambda:RunMicrovm`, `lambda:TerminateMicrovm`, `lambda:CreateMicrovmAuthToken`, `lambda:PassNetworkConnector`, and `iam:PassRole`. Suspending adds the permissions listed above: `lambda:SuspendMicrovm` in the function's role for `suspend_after`, and in the MicroVM's role for `auto_suspend_on_idle`. Grant `lambda:GetMicrovm` to every session's function role, as for `microvm` with HTTP delivery. The role does not need `lambda:ResumeMicrovm`. `lambda:GetMicrovm` is required. Without it, a job whose request gets an HTTP 502 with `x-aws-proxy-error: MICROVM_CONNECT_FAILED`, or no answer, fails at once, with a message that names `lambda:GetMicrovm`. The check runs after any such answer, at most once per 2 seconds.
+A session needs the [permissions](#permissions) of `microvm` with HTTP delivery, including `lambda:GetMicrovm`, and the `lambda:SuspendMicrovm` grants listed there when it suspends. It does not need `lambda:ResumeMicrovm`.
 
 ### Subtypes
 
-The JavaScript operations record MicroVM subtypes, such as `Microvm` on the child context, `MicrovmSession` on a session, and `MicrovmLaunch` on the launch step. The core SDK accepts a custom `sub_type` on `StepConfig`, `ChildConfig`, and `CallbackConfig`. This package does not set it yet, so it records the SDK's default subtypes.
+The JavaScript operations record MicroVM subtypes, such as `Microvm` on the child context, `MicrovmSession` on a session, and `MicrovmLaunch` on the launch step. The core SDK accepts a custom `sub_type` on `StepConfig`, `ChildConfig`, and `CallbackConfig`. The MicroVM operations do not set it yet, so they record the SDK's default subtypes. The AgentCore and AI operations of this package do record their own subtypes: see [Operation subtypes](agentcore.md#operation-subtypes) and `AiOperationSubType` in the [AI guide](ai.md#what-a-call-does).
 
-On replay, the SDK compares the subtype of each operation with its checkpoint. A mismatch fails the execution with `NonDeterministicExecutionError`. So a release that changed the subtypes would fail every execution that waits on a MicroVM during the deploy. So this package must record the MicroVM subtypes from its first published release.
+On replay, the SDK compares the subtype of each operation with its checkpoint. A mismatch fails the execution with `NonDeterministicExecutionError`. So a release that changes the subtypes fails every execution that waits on a MicroVM during the deploy. A later release that adds MicroVM subtypes will fail replay of executions that started before it. So let those executions end before you deploy that release, or invoke through a published version or an alias.
 
 ## Best practices for MicroVM operations
 
@@ -397,6 +529,9 @@ The MicroVM operations handle the network, the service, and the worker lifecycle
 ### Function timeout
 
 1. Set the function timeout so that each request step starts with at least 11 seconds left in the invocation. With less time left, the step attempt fails at once. A function timeout under 11 seconds fails every attempt. So every job over HTTP fails with `MicrovmDeliveryError`, and its message says to raise the function timeout. Every session job goes over HTTP. [Defaults and limits](#defaults-and-limits) explains the 11 seconds and gives the recommended timeout.
+2. On a compute other than Lambda, or in a test, give the durable context a `lambda_context` whose `get_remaining_time_in_millis()` returns the time left, or no `lambda_context` at all. The operations read the remaining time from `context.lambda_context`.
+   - Without a `lambda_context`, the request step assumes no deadline. It keeps no 10-second reserve, and only `retry_window` limits the first retry tier.
+   - A `get_remaining_time_in_millis()` that raises fails the step attempt with its error. The AgentCore request and stop steps read the time the same way.
 
 ### Job inputs
 
@@ -419,7 +554,7 @@ The MicroVM operations handle the network, the service, and the worker lifecycle
 
 ### Job handlers
 
-1. Follow [Best practices for job handlers](../../aws-durable-execution-sdk-python-compute-worker/docs/worker.md#best-practices-for-job-handlers) in the worker README for the code that runs each job in the MicroVM.
+1. Follow [Best practices for job handlers](../../aws-durable-execution-sdk-python-compute-worker/docs/worker.md#best-practices-for-job-handlers) in the worker reference for the code that runs each job in the MicroVM.
 2. Make the side effects of a job safe to repeat.
    - The worker ignores a second delivery of a callback ID. It remembers the callback IDs of its last 1,000 finished jobs, and it forgets them when its process restarts.
    - Each `microvm` call and each `vm.invoke` creates a new callback ID. So when your code runs a job again after a failure, the worker runs it again, also in the same MicroVM.
@@ -454,8 +589,10 @@ The MicroVM operations handle the network, the service, and the worker lifecycle
 ### Custom clients and tests
 
 1. A `client` that you pass must behave as a boto3 `lambda-microvms` client.
+   - It is used as it is and keeps its own user agent.
    - It returns outputs in the boto3 shape, with `ResponseMetadata`. A `RunMicrovm` output without `microvmId`, or without `endpoint` for HTTP delivery, fails the launch with `MicrovmLaunchError`. An output without `ResponseMetadata.RequestId` gives error messages without a request ID.
    - It raises botocore `ClientError` with a `response` that holds `Error.Code` and `ResponseMetadata.HTTPStatusCode`. The default strategy reads both. It fails the step at once for an error of any other class, unless the error is a timeout or a connection failure.
+   - It keeps client retries on, such as the 3 attempts in botocore's standard retry mode of the default client. With client retries turned off, each throttle or server error ends the step attempt. The step retry strategy then allows 5 attempts in all, with 2 to 16 seconds between them. So a short burst of throttling can use up the 5 attempts and fail the step.
    - It sets connect and read timeouts, such as the 5 and 30 seconds of the default client. botocore's own defaults are 60 seconds each. A `RunMicrovm` or `TerminateMicrovm` call that runs past the function timeout records no outcome for its step attempt. So the step runs again. A `CreateMicrovmAuthToken` or `GetMicrovm` call that reaches the invocation reserve fails its attempt. Its thread keeps running until the call returns. So the call can still reach the service after the step stopped waiting for it.
 2. Pass an `opener` when the network reaches the MicroVM endpoint only through a proxy. The default opener ignores the proxy settings in the environment. So without an `opener`, the launch succeeds, and every POST fails. The job then fails with `MicrovmDeliveryError`, after the retries of both tiers. See [Retries in two tiers](#retries-in-two-tiers).
 3. In tests, wrap a real `lambda-microvms` client in botocore's `Stubber`. `Stubber` checks each stubbed output against the API model. Its `add_client_error` raises `ClientError` with `Error.Code` and `ResponseMetadata.HTTPStatusCode`. So the operation and the default strategy read the same fields as from the service. A fake with another shape tests paths that the service never produces. Add `ResponseMetadata` with a `RequestId` to a stubbed output, or pass `response_meta` to `add_client_error`, to test the request IDs in messages. moto has no `lambda-microvms` backend, as of moto 5.2.4.
@@ -463,4 +600,4 @@ The MicroVM operations handle the network, the service, and the worker lifecycle
 ### Permissions and monitoring
 
 1. Give the function's execution role every permission in [Permissions](#permissions), including `lambda:TerminateMicrovm`. Without it, every operation still returns its result, and every MicroVM runs, and is billed, until its maximum duration.
-2. Create an alarm on the log line that starts with `MicroVM "<name>": terminate failed for <id>`, for example with a CloudWatch Logs metric filter that matches `terminate failed for`. A failed terminate does not fail the operation. The operation logs this error instead. The MicroVM then keeps running, and is billed, until its maximum duration: the operation timeout plus 5 minutes, at most 8 hours. This line is the only sign. See [What it does](#what-it-does).
+2. Create an alarm on the log line that starts with `MicroVM "<name>": terminate failed for <id>`, for example with a CloudWatch Logs metric filter that matches `terminate failed for`. A failed terminate does not fail the operation. The operation logs this error instead. The MicroVM then keeps running, and is billed, until its maximum duration: the operation timeout plus 5 minutes, at most 8 hours. This line is the only sign. In the cases that [What it does](#what-it-does) lists, the terminate step never runs, and no log line appears. So the alarm does not cover a MicroVM that those cases leave running.

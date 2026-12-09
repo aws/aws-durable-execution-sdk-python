@@ -12,6 +12,7 @@ import pytest
 from aws_durable_execution_sdk_python.config import Duration
 from aws_durable_execution_sdk_python.exceptions import ValidationError
 
+from aws_durable_execution_sdk_python_extensions.__about__ import __version__
 from aws_durable_execution_sdk_python_extensions.compute.microvm import (
     MAX_JOB_INPUT_BYTES,
     MicrovmConfig,
@@ -298,6 +299,17 @@ def test_creates_one_default_client_per_region(
     # botocore's defaults are 60 seconds each, with legacy retries.
     assert (configs[0].connect_timeout, configs[0].read_timeout) == (5, 30)
     assert configs[0].retries == {"mode": "standard", "total_max_attempts": 3}
+
+
+def test_default_client_sets_user_agent() -> None:
+    clients = operation._DefaultClients()  # noqa: SLF001
+    client: Any = clients.get("us-east-1")
+    try:
+        assert client.meta.config.user_agent_extra == (
+            f"aws-durable-execution-sdk-python-extensions/{__version__} md/microvm"
+        )
+    finally:
+        client.close()
 
 
 def test_takes_the_input_and_the_config_by_keyword_only() -> None:

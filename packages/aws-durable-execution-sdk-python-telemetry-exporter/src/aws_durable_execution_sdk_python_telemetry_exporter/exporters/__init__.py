@@ -26,6 +26,10 @@ from aws_durable_execution_sdk_python_telemetry_exporter.exporters.cloudwatch_lo
 from aws_durable_execution_sdk_python_telemetry_exporter.exporters.dynamodb_exporter import (
     DynamoDBExporter,
 )
+from aws_durable_execution_sdk_python_telemetry_exporter.exporters.elastic_exporter import (
+    ElasticAuth,
+    ElasticExporter,
+)
 from aws_durable_execution_sdk_python_telemetry_exporter.exporters.eventbridge_exporter import (
     EventBridgeExporter,
 )
@@ -68,6 +72,8 @@ __all__ = [
     "AuroraExporter",
     "CloudWatchLogsExporter",
     "DynamoDBExporter",
+    "ElasticAuth",
+    "ElasticExporter",
     "EventBridgeExporter",
     "FileExporter",
     "FileMode",

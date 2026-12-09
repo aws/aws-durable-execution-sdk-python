@@ -113,9 +113,11 @@ class AgentcoreSession:
             ValidationError: When ``name`` or ``options`` is not valid, or the
                 Region of the durable function cannot be determined. No
                 durable operation starts.
-            AttributeError: When ``context`` is not a durable context, for
-                example a job name passed as the first argument. Python
-                raises it at ``context.run_in_child_context``.
+            AttributeError: When ``context`` is not a durable context but
+                ``name`` is valid, for example ``invoke("build", "build",
+                ...)``. Python raises it when the operation reads
+                ``context.execution_context`` to find the Region. A swapped
+                context and name raises ``ValidationError``.
             ValueError: When the JSON of ``job_input`` is over
                 ``MAX_JOB_INPUT_BYTES`` UTF-8 bytes. No durable operation
                 starts.

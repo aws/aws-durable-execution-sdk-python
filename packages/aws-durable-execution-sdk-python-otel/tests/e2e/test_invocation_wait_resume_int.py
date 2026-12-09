@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from contextlib import nullcontext
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -271,6 +272,78 @@ def test_otel_wait_resume_spans_share_default_xray_execution_trace(
     assert completed_wait_span.end_time is not None
     assert after_resume.start_time is not None
     assert completed_wait_span.end_time <= after_resume.start_time
+
+
+def test_execution_view_logs_keep_workflow_span_across_wait_resume(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("_X_AMZN_TRACE_ID", XRAY_TRACE_HEADER)
+    monkeypatch.delenv("DURABLE_EXECUTION_PLUGINS", raising=False)
+    records: list[logging.LogRecord] = []
+
+    class RecordingHandler(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            records.append(record)
+
+    monkeypatch.setattr(logging.getLogger(), "handlers", [RecordingHandler()])
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    tracer = provider.get_tracer(__name__)
+    factory = ExecutionOtelPluginFactory(
+        OtelPluginConfig(tracer_provider=provider, enrich_logger=True)
+    )
+
+    def handler_impl(_event: Any, context: DurableContext) -> str:
+        context.logger.warning("before-wait")
+        context.wait(Duration.from_seconds(1), name="logged-wait")
+        context.logger.warning("after-resume")
+        return "done"
+
+    handler = durable_execution(handler_impl, plugins=[factory])
+    remote = AwsXRayPropagator().extract({"X-Amzn-Trace-Id": XRAY_TRACE_HEADER})
+    initial = [_execution_operation()]
+    checkpoint, operations = _checkpoint_store(initial)
+    with patch("aws_durable_execution_sdk_python.execution.LambdaClient") as cls:
+        client = Mock()
+        client.checkpoint = checkpoint
+        cls.initialize_client.return_value = client
+        with tracer.start_as_current_span("lambda-first", context=remote):
+            first = handler(_event(initial), _lambda_context())
+    assert first["Status"] == InvocationStatus.PENDING.value
+
+    resumed_operations = [
+        replace(op, status=OperationStatus.SUCCEEDED, end_timestamp=datetime.now(UTC))
+        if op.name == "logged-wait"
+        else op
+        for op in operations.values()
+    ]
+    wait_id = next(
+        op.operation_id for op in resumed_operations if op.name == "logged-wait"
+    )
+    checkpoint, _ = _checkpoint_store(resumed_operations)
+    with patch("aws_durable_execution_sdk_python.execution.LambdaClient") as cls:
+        client = Mock()
+        client.checkpoint = checkpoint
+        cls.initialize_client.return_value = client
+        with tracer.start_as_current_span("lambda-resume", context=remote):
+            second = handler(
+                _event(resumed_operations, updated_operation_ids=[wait_id]),
+                _lambda_context(),
+            )
+    assert second["Status"] == InvocationStatus.SUCCEEDED.value
+
+    workflow_spans = [s for s in exporter.get_finished_spans() if s.name == "Workflow"]
+    assert len(workflow_spans) == 1
+    workflow = workflow_spans[0].context
+    messages = [r for r in records if r.getMessage() in {"before-wait", "after-resume"}]
+    assert [r.getMessage() for r in messages] == ["before-wait", "after-resume"]
+    assert {getattr(r, "traceId", None) for r in messages} == {
+        f"{workflow.trace_id:032x}"
+    }
+    assert {getattr(r, "spanId", None) for r in messages} == {
+        f"{workflow.span_id:016x}"
+    }
 
 
 _PluginT = TypeVar("_PluginT", bound=DurableInstrumentationPlugin)
