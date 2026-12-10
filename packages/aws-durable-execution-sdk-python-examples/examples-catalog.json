@@ -46,6 +46,17 @@
       "path": "./src/step/step_with_retry.py"
     },
     {
+      "name": "Step Default Retry Strategy",
+      "description": "Disable retries by default with default_retry_strategy, and let one step opt back in with its own retry_strategy",
+      "handler": "step_default_retry_strategy.handler",
+      "integration": true,
+      "durableConfig": {
+        "RetentionPeriodInDays": 7,
+        "ExecutionTimeout": 300
+      },
+      "path": "./src/step/step_default_retry_strategy.py"
+    },
+    {
       "name": "Step Semantics Async Default",
       "description": "Experimental: make every step AT_LEAST_ONCE_ASYNC with default_step_semantics, and keep AT_LEAST_ONCE on the step that makes an idempotency key",
       "handler": "step_semantics_async_default.handler",

@@ -578,7 +578,10 @@ class StepConfig:
 
     Args:
         retry_strategy: Decides whether and when a failed attempt is retried.
-            If None, the SDK uses its default retry strategy.
+            If None, the SDK uses the default_retry_strategy of
+            durable_execution, or its own default retry strategy when
+            default_retry_strategy is not set. A strategy set here wins over
+            the execution default.
 
         step_semantics: How often one attempt may run the function.
             The default is AT_LEAST_ONCE. A step that does not set this

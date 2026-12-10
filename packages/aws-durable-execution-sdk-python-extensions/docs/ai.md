@@ -37,7 +37,7 @@ The first argument of each call is the context that the call runs in. Inside a c
 | `transport` | `None` | Callable that sends one request. It replaces `endpoint` and `headers`. Use an AWS transport or your own callable. |
 | `model` | `"strands-decider-latest"` | Value of the request's `model` field. |
 | `threshold` | `0.5` | Probability at or above which `check` and `label` answer yes. |
-| `retry_strategy` | The SDK's default step retry strategy | Retry strategy for every operation from this factory. |
+| `retry_strategy` | Handler `default_retry_strategy`, then SDK default | Retry strategy for every operation from this factory. |
 
 The AWS transports are:
 
@@ -82,7 +82,7 @@ The step calls the transport directly and sets no deadline of its own. So a tran
 |---|---|---|
 | `transport` | `bedrock_transport()` | Callable that sends one request to the model. It is the only positional argument. |
 | `max_tokens` | `1024` | Reply limit in tokens for every `ask` call from this factory. |
-| `retry_strategy` | The SDK's default step retry strategy | Retry strategy for `ask`. |
+| `retry_strategy` | Handler `default_retry_strategy`, then SDK default | Retry strategy for `ask`. |
 
 `bedrock_transport(config=None)` takes a `BedrockConfig`:
 
@@ -260,7 +260,7 @@ Every error class extends `AiError`, which extends the SDK's `DurableOperationEr
 | `LlmMaxTokensError` | The `ask` reply stops at `max_tokens`. A retry with the same limit stops at the same place. |
 | `LlmStoppedError` | The `ask` reply stops for another reason, such as a guardrail that intervened, or has no stop reason (`stop_reason=None`). `stop_reason` says why, or is `None` when the reply had none. |
 
-The step uses the SDK's default step retry strategy, as `context.step` does. Pass `retry_strategy=` to `decider()` or `llm()` to replace it. A custom strategy can read `DeciderError.status` and `LlmStoppedError.stop_reason`. For example, it can stop on status 422, `LlmMaxTokensError`, and `DeciderInvalidResponseError`, because they repeat.
+The step uses the handler's `default_retry_strategy`, or the SDK's default step retry strategy when the handler sets none. Pass `retry_strategy=` to `decider()` or `llm()` to replace either. A custom strategy can read `DeciderError.status` and `LlmStoppedError.stop_reason`. For example, it can stop on status 422, `LlmMaxTokensError`, and `DeciderInvalidResponseError`, because they repeat.
 
 ## Permissions
 
