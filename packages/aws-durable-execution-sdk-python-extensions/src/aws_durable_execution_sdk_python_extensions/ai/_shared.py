@@ -90,7 +90,9 @@ def run_step(
     own class.
 
     The step checkpoints plain JSON, as the JavaScript SDK does. When
-    ``retry_strategy`` is ``None``, the step uses the SDK's default strategy.
+    ``retry_strategy`` is ``None``, the step uses the handler's
+    ``default_retry_strategy``, or the SDK's default strategy when the
+    handler sets none.
 
     When the step fails with an :class:`AiError`, the SDK raises ``StepError``
     with that error rebuilt as ``__cause__``. This function raises a copy of

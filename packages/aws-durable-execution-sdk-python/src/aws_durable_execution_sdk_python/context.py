@@ -901,6 +901,11 @@ class DurableContext(DurableContextProtocol):
             config = StepConfig()
         if not config._step_semantics_set:  # noqa: SLF001
             config = replace(config, step_semantics=self.state.default_step_semantics)
+        if config.retry_strategy is None:
+            config = replace(
+                config,
+                retry_strategy=getattr(self.state, "default_retry_strategy", None),
+            )
         sub_type = config.sub_type or OperationSubType.STEP.value
         with self._operation_replay_aware(
             sub_type, step_name, operation_type=OperationType.STEP

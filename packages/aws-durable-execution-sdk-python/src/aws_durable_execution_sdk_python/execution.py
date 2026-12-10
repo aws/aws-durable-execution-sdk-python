@@ -43,6 +43,8 @@ if TYPE_CHECKING:
 
     from mypy_boto3_lambda import LambdaClient as Boto3LambdaClient
 
+    from aws_durable_execution_sdk_python.retries import RetryDecision
+
     from aws_durable_execution_sdk_python.types import LambdaContext
 
 
@@ -174,6 +176,7 @@ def durable_execution(
     boto3_client: Boto3LambdaClient | None = None,
     plugins: list[DurableInstrumentationPluginFactory] | None = None,
     default_step_semantics: StepSemantics = StepSemantics.AT_LEAST_ONCE,
+    default_retry_strategy: Callable[[Exception, int], RetryDecision] | None = None,
 ) -> Callable[[Any, LambdaContext], Any]: ...
 
 
@@ -184,6 +187,7 @@ def durable_execution(
     boto3_client: Boto3LambdaClient | None = None,
     plugins: list[DurableInstrumentationPluginFactory] | None = None,
     default_step_semantics: StepSemantics = StepSemantics.AT_LEAST_ONCE,
+    default_retry_strategy: Callable[[Exception, int], RetryDecision] | None = None,
 ) -> Callable[
     [Callable[[Any, DurableContext], Any]],
     Callable[[Any, LambdaContext], Any],
@@ -196,6 +200,7 @@ def durable_execution(
     boto3_client: Boto3LambdaClient | None = None,
     plugins: list[DurableInstrumentationPluginFactory] | None = None,
     default_step_semantics: StepSemantics = StepSemantics.AT_LEAST_ONCE,
+    default_retry_strategy: Callable[[Exception, int], RetryDecision] | None = None,
 ) -> (
     Callable[[Any, LambdaContext], Any]
     | Callable[
@@ -221,6 +226,13 @@ def durable_execution(
             step_semantics wins. Before you set AT_LEAST_ONCE_ASYNC here, read
             StepSemantics: a step whose result becomes an idempotency key for
             a later step needs its own AT_LEAST_ONCE.
+        default_retry_strategy: The retry strategy of every step whose
+            StepConfig.retry_strategy is None. It applies to the steps of
+            every context in the execution, including child contexts, map
+            items and parallel branches. It also applies to the steps that
+            SDK extensions create, unless the extension sets retry_strategy
+            itself. A step's own retry_strategy wins. The default is the SDK
+            retry strategy, RetryPresets.default().
     """
     # Decorator called with parameters
     if func is None:
@@ -230,6 +242,7 @@ def durable_execution(
             boto3_client=boto3_client,
             plugins=plugins,
             default_step_semantics=default_step_semantics,
+            default_retry_strategy=default_retry_strategy,
         )
 
     logger.debug("Starting durable execution handler...")
@@ -277,6 +290,7 @@ def durable_execution(
             plugin_executor=plugin_executor,
             updated_operation_ids=invocation_input.updated_operation_ids,
             default_step_semantics=default_step_semantics,
+            default_retry_strategy=default_retry_strategy,
         )
 
         try:

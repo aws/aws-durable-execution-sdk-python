@@ -541,3 +541,29 @@ def _error_name(call: Any) -> str:
     except Exception as error:  # noqa: BLE001 - the test inspects it
         return type(error).__name__
     return "ok"
+
+
+def test_the_handler_default_retry_strategy_applies_when_none_is_set() -> None:
+    """The decider step has no strategy of its own, so the handler's applies."""
+    from aws_durable_execution_sdk_python import DurableContext, durable_execution
+    from aws_durable_execution_sdk_python_testing.runner import (
+        DurableFunctionTestRunner,
+    )
+
+    fake = FakeDecider(DeciderError(message="busy", status=503))
+    decide = decider(transport=fake)
+
+    @durable_execution(default_retry_strategy=no_retry)
+    def handler(_event: Any, context: DurableContext) -> Any:
+        try:
+            decide.check(context, "Q?", "x")
+        except DeciderError as error:
+            return {"error": error.message}
+        return {"error": None}
+
+    with DurableFunctionTestRunner(handler=handler, poll_interval=0.05) as runner:
+        result = runner.run(input="{}", execution_timeout=WAIT_LIMIT)
+
+    assert json.loads(result.result) == {"error": "busy"}
+    # The SDK default would retry a 503. The handler default does not.
+    assert len(fake.requests) == 1
