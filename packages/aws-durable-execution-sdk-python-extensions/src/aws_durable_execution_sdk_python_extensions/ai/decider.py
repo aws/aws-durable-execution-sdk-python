@@ -392,8 +392,9 @@ def decider(
         model: The value of the request's ``model`` field.
         threshold: The probability at or above which ``check`` and ``label``
             answer yes. The default is 0.5.
-        retry_strategy: The step retry strategy. The default is the SDK's
-            default step retry strategy.
+        retry_strategy: The step retry strategy. The default is the
+            handler's ``default_retry_strategy``, or the SDK's default step
+            retry strategy when the handler sets none.
 
     Raises:
         TypeError: When neither ``transport`` nor ``endpoint`` is set and

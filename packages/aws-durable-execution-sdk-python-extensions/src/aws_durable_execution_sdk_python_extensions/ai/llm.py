@@ -350,8 +350,9 @@ def llm(
         transport: The function that sends each request. The default is
             ``bedrock_transport()``.
         max_tokens: The reply limit in tokens, 1024 by default.
-        retry_strategy: The step retry strategy. The default is the SDK's
-            default step retry strategy.
+        retry_strategy: The step retry strategy. The default is the
+            handler's ``default_retry_strategy``, or the SDK's default step
+            retry strategy when the handler sets none.
     """
     return Llm(
         transport if transport is not None else bedrock_transport(),

@@ -170,6 +170,19 @@ def handler(event: dict, context: DurableContext) -> dict:
 
 `RetryPresets` in `aws_durable_execution_sdk_python.retries` holds ready-made strategies.
 
+`@durable_execution(default_retry_strategy=...)` sets the retry strategy of every step that does not set its own. This example makes retries opt-in. A step's own `retry_strategy` still wins, and without either, the SDK default applies:
+
+```python
+from aws_durable_execution_sdk_python.retries import RetryPresets
+
+
+@durable_execution(default_retry_strategy=RetryPresets.none())
+def handler(event: dict, context: DurableContext) -> dict:
+    ...
+```
+
+The default applies in child contexts, `map` items, `parallel` branches, the `wait_for_callback` submitter step, and the steps that SDK extensions create, unless the extension sets its own strategy. The MicroVM and AgentCore steps that set their own strategy keep it. Their session-ID steps do not set one, so they use the handler default. It also applies to an interrupted `AT_MOST_ONCE` step.
+
 ### Step semantics
 
 `StepConfig(step_semantics=...)` sets how often one attempt may run the step function:

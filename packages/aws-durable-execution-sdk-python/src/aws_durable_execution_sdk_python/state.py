@@ -53,6 +53,7 @@ if TYPE_CHECKING:
     from collections.abc import MutableMapping
 
     from aws_durable_execution_sdk_python.plugin import _EndHookClaim
+    from aws_durable_execution_sdk_python.retries import RetryDecision
 
 logger = logging.getLogger(__name__)
 
@@ -384,6 +385,11 @@ class ExecutionState:
 
     # The semantics of every step whose StepConfig sets none.
     default_step_semantics: StepSemantics = StepSemantics.AT_LEAST_ONCE
+    # The retry strategy of every step whose StepConfig sets none.
+    # Annotation only, with no class value: an ExecutionState always sets it
+    # in __init__. Tests use Mock(spec=ExecutionState), which then has no
+    # invented strategy to pass to steps.
+    default_retry_strategy: Callable[[Exception, int], RetryDecision] | None
 
     def __init__(
         self,
@@ -395,9 +401,11 @@ class ExecutionState:
         batcher_config: CheckpointBatcherConfig | None = None,
         updated_operation_ids: list[str] | None = None,
         default_step_semantics: StepSemantics = StepSemantics.AT_LEAST_ONCE,
+        default_retry_strategy: Callable[[Exception, int], RetryDecision] | None = None,
     ):
         self.durable_execution_arn: str = durable_execution_arn
         self.default_step_semantics = default_step_semantics
+        self.default_retry_strategy = default_retry_strategy
         self._current_checkpoint_token: str = initial_checkpoint_token
         self._operations: dict[str, Operation] = dict(operations)
         self._service_client: DurableServiceClient = service_client
