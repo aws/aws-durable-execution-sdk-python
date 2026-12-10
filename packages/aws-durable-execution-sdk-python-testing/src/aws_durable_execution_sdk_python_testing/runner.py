@@ -579,6 +579,18 @@ class DurableFunctionTestResult:
         try:
             svc_operations = events_to_operations(history_response.events)
         except Exception as e:
+            # A distributed map event is rejected because the testing library
+            # does not model distributed maps yet. Dropping every operation and
+            # still reporting the execution's status would show the caller a
+            # succeeded execution with no distributed map operation at all, so
+            # this one case fails instead. Any other unknown event keeps the
+            # existing behaviour, because callers may rely on it.
+            if any(
+                event.event_type.startswith("DistributedMap")
+                for event in history_response.events
+            ):
+                msg = "Distributed map is not supported by the testing library yet"
+                raise DurableFunctionsTestError(msg) from e
             logger.warning("Failed to convert events to operations: %s", e)
             svc_operations = []
 

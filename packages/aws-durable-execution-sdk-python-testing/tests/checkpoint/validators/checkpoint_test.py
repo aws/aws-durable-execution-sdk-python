@@ -22,6 +22,7 @@ from aws_durable_execution_sdk_python_testing.child_dispatcher import (
     payload_size_bytes,
 )
 from aws_durable_execution_sdk_python_testing.exceptions import (
+    DurableFunctionsTestError,
     InvalidParameterValueException,
 )
 from aws_durable_execution_sdk_python_testing.execution import Execution
@@ -49,6 +50,23 @@ def test_validate_input_empty_updates():
     """Test validation with empty updates list."""
     execution = _create_test_execution()
     CheckpointValidator.validate_input([], execution)
+
+
+def test_validate_input_rejects_a_distributed_map_as_unsupported():
+    """A distributed map fails the run instead of being retried as an unknown type."""
+    execution = _create_test_execution()
+    updates = [
+        OperationUpdate(
+            operation_id="test-map-id",
+            operation_type=OperationType.DISTRIBUTED_MAP,
+            action=OperationAction.START,
+        )
+    ]
+    with pytest.raises(
+        DurableFunctionsTestError,
+        match="Distributed map is not supported by the testing library yet",
+    ):
+        CheckpointValidator.validate_input(updates, execution)
 
 
 def test_validate_input_single_valid_update():
