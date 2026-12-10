@@ -116,3 +116,32 @@ def test_export_marshals_floats_as_numbers() -> None:
     assert output["n"] == {"N": "3"}
     assert output["ok"] == {"BOOL": True}
     assert output["none"] == {"NULL": True}
+
+
+def test_measure_returns_the_dynamodb_item_size() -> None:
+    # Sizes follow the DynamoDB guide's "DynamoDB item sizes and formats".
+    rendered = {
+        "executionArn": "arn",  # 12 + 3 = 15
+        "emittedAt": "t1",  # 9 + 2 = 11
+        "s": "é",  # 1 + 2 UTF-8 bytes = 3
+        "n": -1230.0,  # 1 + (3 significant digits: 2 bytes) + 1 = 4
+        "z": 0,  # 1 + (no significant digits) + 1 = 2
+        "ok": True,  # 2 + 1 = 3
+        "none": None,  # 4 + 1 = 5
+        "l": [],  # 1 + 3 = 4
+        # 1 + 3 + one element (1 + "k" 1 + list 3 + one element (1 + 2)) = 12
+        "m": {"k": [1]},
+    }
+    with_sort_key = DynamoDBExporter(table_name="t", client=FakeDynamoDBClient())
+    # The key attributes count too: pk 2 + 3 = 5 and sk 2 + 2 = 4.
+    assert with_sort_key.measure(rendered) == 68
+    without_sort_key = DynamoDBExporter(
+        table_name="t", sort_key=None, client=FakeDynamoDBClient()
+    )
+    assert without_sort_key.measure(rendered) == 64
+
+
+def test_measure_returns_none_for_a_value_without_utf8_encoding() -> None:
+    exporter = DynamoDBExporter(table_name="t", client=FakeDynamoDBClient())
+    rendered = {"executionArn": "arn", "emittedAt": "t1", "s": "a\ud800b"}
+    assert exporter.measure(rendered) is None
