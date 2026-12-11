@@ -20,6 +20,9 @@ from aws_durable_execution_sdk_python_testing.checkpoint.processors.callback imp
 from aws_durable_execution_sdk_python_testing.checkpoint.processors.context import (
     ContextProcessor,
 )
+from aws_durable_execution_sdk_python_testing.checkpoint.processors.dmap import (
+    DistributedMapProcessor,
+)
 from aws_durable_execution_sdk_python_testing.checkpoint.processors.execution import (
     ExecutionProcessor,
 )
@@ -34,6 +37,9 @@ from aws_durable_execution_sdk_python_testing.checkpoint.processors.wait import 
 )
 from aws_durable_execution_sdk_python_testing.exceptions import (
     InvalidParameterValueException,
+)
+from aws_durable_execution_sdk_python_testing.function_targets import (
+    payload_size_bytes,
 )
 from aws_durable_execution_sdk_python_testing.observer import ExecutionNotifier
 
@@ -74,6 +80,7 @@ class CheckpointRequestDispatcher:
         OperationType.CALLBACK: CallbackProcessor(),
         OperationType.EXECUTION: ExecutionProcessor(),
         OperationType.CHAINED_INVOKE: ChainedInvokeProcessor(),
+        OperationType.DISTRIBUTED_MAP: DistributedMapProcessor(),
     }
 
     def __init__(
@@ -179,8 +186,16 @@ def _estimate_payload_size(update: OperationUpdate) -> int:
     Approximate — paging decisions need this to be consistent and
     reproducible, not exact. Sums JSON-ish lengths of ``payload`` and
     ``error`` fields when present.
+    For a distributed map it returns the size of the start options instead.
     """
     size = 0
+    if update.operation_type == OperationType.DISTRIBUTED_MAP:
+        options = update.distributed_map_options
+        if options is None:
+            return 0
+        return payload_size_bytes(
+            json.dumps(options.to_dict(), separators=(",", ":"), ensure_ascii=False)
+        )
     payload = update.payload
     if payload is not None:
         size += _byte_length(payload)

@@ -17,6 +17,7 @@ from aws_durable_execution_sdk_python_testing.checkpoint.effects import (
     CallbackCreated,
     ChainedInvokeStarted,
     Completed,
+    DistributedMapStarted,
     Failed,
 )
 
@@ -25,6 +26,7 @@ if TYPE_CHECKING:
 
     from aws_durable_execution_sdk_python.lambda_service import (
         CallbackOptions,
+        DistributedMapOptions,
         ErrorObject,
     )
 
@@ -73,6 +75,18 @@ class ExecutionObserver(ABC):
         payload: str | None,
     ) -> None:
         """Called when a chained invoke is accepted and must be dispatched."""
+
+    def on_distributed_map_started(  # noqa: B027  # a subclass need not override it
+        self,
+        execution_arn: str,
+        operation_id: str,
+        options: DistributedMapOptions,
+    ) -> None:
+        """Called when a distributed map is accepted and its run must start.
+
+        Concrete and empty, so a subclass that does not override it still
+        instantiates.
+        """
 
 
 class ExecutionNotifier:
@@ -129,6 +143,21 @@ class ExecutionNotifier:
             )
         )
 
+    def notify_distributed_map_started(
+        self,
+        execution_arn: str,
+        operation_id: str,
+        options: DistributedMapOptions,
+    ) -> None:
+        """Record that a distributed map was accepted."""
+        self.effects.append(
+            DistributedMapStarted(
+                execution_arn=execution_arn,
+                operation_id=operation_id,
+                options=options,
+            )
+        )
+
 
 def apply_effects(
     effects: Iterable[CheckpointEffect], observer: ExecutionObserver
@@ -153,4 +182,8 @@ def apply_effects(
                 effect.function_name,
                 effect.tenant_id,
                 effect.payload,
+            )
+        elif isinstance(effect, DistributedMapStarted):
+            observer.on_distributed_map_started(
+                effect.execution_arn, effect.operation_id, effect.options
             )

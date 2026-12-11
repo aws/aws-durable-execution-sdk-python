@@ -1,8 +1,13 @@
 """Unit tests for executor module."""
 
 import asyncio
+import re
+import threading
 import time
+from dataclasses import replace
 from datetime import UTC, datetime
+from types import SimpleNamespace
+from typing import Any
 from unittest.mock import ANY, Mock, patch
 
 import pytest
@@ -24,12 +29,42 @@ from aws_durable_execution_sdk_python.lambda_service import (
     ErrorObject,
     ExecutionDetails,
 )
+from aws_durable_execution_sdk_python.lambda_service import (
+    DistributedMapCompletionConfig,
+    DistributedMapDetails,
+    DistributedMapFunctionResponseType,
+    DistributedMapInlineSourceConfig,
+    DistributedMapOptions,
+    DistributedMapProcessorConfig,
+    DistributedMapResultCollectionConfig,
+    DistributedMapResultCollectionMode,
+    DistributedMapResultItem,
+    DistributedMapSourceConfig,
+    DistributedMapSourceType,
+)
+from aws_durable_execution_sdk_python.config import DistributedMapItemStatus
+from aws_durable_execution_sdk_python import (
+    process_distributed_map_items,
+)
+from aws_durable_execution_sdk_python.dmap.models import DistributedMapRunArn
 from aws_durable_execution_sdk_python_testing.exceptions import (
     IllegalStateException,
     InvalidParameterValueException,
     ResourceNotFoundException,
 )
 from aws_durable_execution_sdk_python_testing.child_dispatcher import KnownOutcome
+from aws_durable_execution_sdk_python_testing.child_dispatcher import (
+    FunctionRegistry,
+)
+from aws_durable_execution_sdk_python_testing.clock import RealClock, SkipClock
+from aws_durable_execution_sdk_python_testing.dmap import engine as engine_module
+from aws_durable_execution_sdk_python_testing.dmap.engine import (
+    DistributedMapEngine,
+)
+from aws_durable_execution_sdk_python_testing.dmap.state import INTERNAL_ERROR_MESSAGE
+from aws_durable_execution_sdk_python_testing.dmap.invoker import (
+    InProcessDistributedMapFunctions,
+)
 from aws_durable_execution_sdk_python_testing.execution import (
     ExecutionStatus,
     Execution,
@@ -40,6 +75,7 @@ from aws_durable_execution_sdk_python_testing.executor import (
 )
 from aws_durable_execution_sdk_python_testing.invoker import InvokeResponse
 from aws_durable_execution_sdk_python_testing.model import (
+    EventResults,
     ListDurableExecutionsResponse,
     SendDurableExecutionCallbackFailureResponse,
     SendDurableExecutionCallbackHeartbeatResponse,
@@ -75,6 +111,7 @@ class MockExecutionObserver(ExecutionObserver):
         self.retry_schedules = {}
         self.callback_creations = {}
         self.chained_invoke_starts = {}
+        self.distributed_map_starts = {}
 
     def on_completed(self, execution_arn: str, result: str | None = None) -> None:
         """Capture completion events."""
@@ -111,6 +148,18 @@ class MockExecutionObserver(ExecutionObserver):
             "function_name": function_name,
             "tenant_id": tenant_id,
             "payload": payload,
+        }
+
+    def on_distributed_map_started(
+        self,
+        execution_arn: str,
+        operation_id: str,
+        options: DistributedMapOptions,
+    ) -> None:
+        """Capture distributed map start events."""
+        self.distributed_map_starts[execution_arn] = {
+            "operation_id": operation_id,
+            "options": options,
         }
 
     def on_callback_completed(
@@ -2375,6 +2424,83 @@ def test_get_execution_history_with_events(executor, mock_store):
     assert result.events[1].event_type == "StepSucceeded"
 
 
+def _dmap_history_execution(
+    *, with_updates: bool
+) -> tuple[Mock, list[DistributedMapResultItem]]:
+    """An execution whose INLINE map run SUCCEEDED with one result."""
+    results = [
+        DistributedMapResultItem("item-0", DistributedMapItemStatus.SUCCEEDED, "1")
+    ]
+    now = datetime.now(UTC)
+    operation = Operation(
+        operation_id="dmap-1",
+        operation_type=OperationType.DISTRIBUTED_MAP,
+        status=OperationStatus.SUCCEEDED,
+        start_timestamp=now,
+        end_timestamp=now,
+        distributed_map_details=DistributedMapDetails(
+            distributed_map_run_arn="arn-parent/distributed-map-run/abc",
+            success_count=1,
+            failure_count=0,
+            read_count=1,
+            results=results,
+        ),
+    )
+    start = OperationUpdate(
+        operation_id="dmap-1",
+        operation_type=OperationType.DISTRIBUTED_MAP,
+        action=OperationAction.START,
+        distributed_map_options=DistributedMapOptions(
+            max_concurrency=1,
+            source=DistributedMapSourceConfig.create_inline(["1"]),
+            processor=DistributedMapProcessorConfig(function_name="proc"),
+            result_collection=DistributedMapResultCollectionConfig(
+                DistributedMapResultCollectionMode.INLINE
+            ),
+        ),
+    )
+    execution = Mock()
+    execution.operations = [operation]
+    execution.updates = [start] if with_updates else []
+    execution.update_timestamps = [now] if with_updates else []
+    execution.invocation_completions = []
+    execution.durable_execution_arn = ""
+    execution.distributed_map_started_at = {}
+    execution.chained_invoke_children = {}
+    return execution, results
+
+
+def test_get_execution_history_gives_a_map_terminal_event_its_results(
+    executor, mock_store
+):
+    execution, results = _dmap_history_execution(with_updates=True)
+    mock_store.load.return_value = execution
+
+    events = executor.get_execution_history("arn", include_execution_data=True).events
+
+    assert [e.event_type for e in events] == [
+        "DistributedMapStarted",
+        "DistributedMapSucceeded",
+    ]
+    details = events[1].distributed_map_succeeded_details
+    assert details is not None
+    assert details.results == EventResults(payload=results, truncated=False)
+
+
+def test_get_execution_history_without_a_start_update_omits_map_results(
+    executor, mock_store
+):
+    execution, _ = _dmap_history_execution(with_updates=False)
+    mock_store.load.return_value = execution
+
+    events = executor.get_execution_history("arn", include_execution_data=True).events
+
+    assert [e.event_type for e in events] == ["DistributedMapSucceeded"]
+    details = events[0].distributed_map_succeeded_details
+    assert details is not None
+    assert details.results is None
+
+
 def test_get_execution_history_reverse_order(executor, mock_store):
     """Test get_execution_history with reverse order."""
     op1 = Operation(
@@ -3850,3 +3976,1228 @@ def test_shutdown_waits_for_a_child_start_already_past_its_check(
     )
     # The child was launched: its timeout and its first invocation are scheduled.
     assert mock_scheduler.call_later.call_count == 2
+
+
+# region Distributed map
+
+
+def _dmap_options(
+    processor: str = "square",
+    items: tuple[str, ...] = ("1", "2"),
+    *,
+    completion: DistributedMapCompletionConfig | None = None,
+    max_concurrency: int = 1,
+    max_items: int | None = None,
+) -> DistributedMapOptions:
+    return DistributedMapOptions(
+        max_concurrency=max_concurrency,
+        source=DistributedMapSourceConfig(
+            source_type=DistributedMapSourceType.INLINE,
+            max_items=max_items,
+            inline_source_config=DistributedMapInlineSourceConfig(items=list(items)),
+        ),
+        processor=DistributedMapProcessorConfig(
+            function_name=processor,
+            function_response_types=[
+                DistributedMapFunctionResponseType.REPORT_BATCH_ITEM_OUTCOMES
+            ],
+            # One item per batch.
+            batch_size=1,
+            max_retry_attempts=0,
+        ),
+        completion_config=completion,
+        result_collection=DistributedMapResultCollectionConfig(
+            DistributedMapResultCollectionMode.INLINE
+        ),
+    )
+
+
+def _square(event: dict, context: Any) -> dict:
+    return process_distributed_map_items(event, lambda item, item_ctx: item * item)
+
+
+def _fail_item(item: int, item_ctx: Any) -> int:
+    msg = f"bad {item}"
+    raise ValueError(msg)
+
+
+def _always_fails(event: dict, context: Any) -> dict:
+    return process_distributed_map_items(event, _fail_item)
+
+
+def _scheduled_run(
+    executor: Executor,
+    execution_arn: str,
+    operation_id: str,
+    options: DistributedMapOptions,
+) -> Any:
+    """Return the async function that on_distributed_map_started passes to call_later."""
+    with patch.object(executor, "_scheduler") as scheduler:
+        executor.on_distributed_map_started(execution_arn, operation_id, options)
+    return scheduler.call_later.call_args.args[0]
+
+
+class _DmapRunner:
+    """A real executor and scheduler for distributed map runs, with the parent re-invoke recorded."""
+
+    def __init__(
+        self,
+        functions: dict[str, Any] | None = None,
+        *,
+        with_adapter: bool = True,
+    ) -> None:
+        from aws_durable_execution_sdk_python_testing.scheduler import Scheduler
+
+        self.registry = FunctionRegistry()
+        for name, handler in (functions or {"square": _square}).items():
+            self.registry.register(name, handler, is_durable=False)
+        self.store = InMemoryExecutionStore()
+        self.scheduler = Scheduler()
+        self.scheduler.start()
+        self.executor = Executor(
+            self.store,
+            self.scheduler,
+            Mock(),
+            Mock(),
+            clock=SkipClock(),
+            distributed_map_functions=InProcessDistributedMapFunctions(
+                self.registry,
+                lambda _call: SimpleNamespace(aws_request_id="req"),
+                5,
+                RealClock(),
+            )
+            if with_adapter
+            else None,
+            distributed_map_skip_backoffs=True,
+        )
+        self.reinvoked: list[str] = []
+
+        def record(execution_arn: str, *args: Any, **kwargs: Any) -> None:
+            self.reinvoked.append(execution_arn)
+
+        self.executor._invoke_execution = record  # type: ignore[method-assign]  # noqa: SLF001
+        self._finished: set[str] = set()
+        self._finished_cond = threading.Condition()
+        finish = self.executor._finish_distributed_map  # noqa: SLF001
+
+        async def record_finish(execution_arn: str, *args: Any) -> None:
+            try:
+                await finish(execution_arn, *args)
+            finally:
+                with self._finished_cond:
+                    self._finished.add(execution_arn)
+                    self._finished_cond.notify_all()
+
+        self.executor._finish_distributed_map = record_finish  # type: ignore[method-assign, assignment]  # noqa: SLF001
+
+    def close(self) -> None:
+        self.executor.shutdown()
+        self.scheduler.stop()
+
+    def run(self, parent: Execution, options: DistributedMapOptions) -> None:
+        """Start the run as on_distributed_map_started does, and wait for its end."""
+        start = _scheduled_run(
+            self.executor, parent.durable_execution_arn, "dmap-1", options
+        )
+
+        async def drive() -> None:
+            await start()
+
+        asyncio.run(drive())
+        self.wait_until_closed(parent)
+
+    def wait_until_closed(self, parent: Execution, timeout: float = 10) -> None:
+        """Wait until the run of ``parent`` is removed and its outcome handled."""
+        arn = parent.durable_execution_arn
+        with self._finished_cond:
+            finished = self._finished_cond.wait_for(
+                lambda: arn in self._finished, timeout
+            )
+        assert finished, "the map run did not close"
+        executor = self.executor
+        runs = executor._distributed_map_runs  # noqa: SLF001
+        deadline = time.monotonic() + timeout
+        # The run lane removes the run after it schedules the outcome.
+        while True:
+            with runs._lock:  # noqa: SLF001
+                keys = list(runs._runs)  # noqa: SLF001
+            with executor._closing_cond:  # noqa: SLF001
+                keys += list(executor._distributed_map_reader_pools)  # noqa: SLF001
+            if all(key[0] != arn for key in keys):
+                return
+            assert time.monotonic() < deadline, "the map run was not removed"
+            time.sleep(0.01)
+
+
+@pytest.fixture
+def dmap_runner():
+    runners: list[_DmapRunner] = []
+
+    def make(*args: Any, **kwargs: Any) -> _DmapRunner:
+        runner = _DmapRunner(*args, **kwargs)
+        runners.append(runner)
+        return runner
+
+    yield make
+    for runner in runners:
+        runner.close()
+
+
+DMAP_CHECKPOINT_TIME = datetime(2024, 1, 1, tzinfo=UTC)
+# The parent from _parent_with_dmap in durable execution ARN form, in the executor's default region.
+PARENT_DURABLE_EXECUTION_ARN = (
+    "arn:aws:lambda:us-west-2:123456789012:function:parent:$LATEST"
+    "/durable-execution/parent-exec/parent-inv"
+)
+
+
+def _parent_with_dmap(
+    store, options: DistributedMapOptions, invocation_id: str = "parent-inv"
+) -> Execution:
+    """Persist a running parent with a PENDING map and its START update."""
+    parent = Execution.new(
+        StartDurableExecutionInput(
+            account_id="123456789012",
+            function_name="parent",
+            function_qualifier="$LATEST",
+            execution_name="parent-exec",
+            execution_timeout_seconds=300,
+            execution_retention_period_days=7,
+            invocation_id=invocation_id,
+        )
+    )
+    parent.start()
+    parent.operations.append(
+        Operation(
+            operation_id="dmap-1",
+            operation_type=OperationType.DISTRIBUTED_MAP,
+            status=OperationStatus.PENDING,
+            name="map",
+            start_timestamp=DMAP_CHECKPOINT_TIME,
+        )
+    )
+    parent.updates.append(
+        OperationUpdate(
+            operation_id="dmap-1",
+            operation_type=OperationType.DISTRIBUTED_MAP,
+            action=OperationAction.START,
+            name="map",
+            distributed_map_options=options,
+        )
+    )
+    parent.update_timestamps.append(DMAP_CHECKPOINT_TIME)
+    store.save(parent)
+    return parent
+
+
+def _dmap_operation(store, parent: Execution) -> Operation:
+    return store.load(parent.durable_execution_arn).find_operation("dmap-1")[1]
+
+
+def _dmap_event_types(executor: Executor, parent: Execution) -> list[str]:
+    history = executor.get_execution_history(parent.durable_execution_arn)
+    return [e.event_type for e in history.events if "DistributedMap" in e.event_type]
+
+
+def test_on_distributed_map_started_only_schedules(
+    executor, mock_scheduler, mock_store
+):
+    executor.on_distributed_map_started("arn", "dmap-1", _dmap_options())
+
+    mock_scheduler.call_later.assert_called_once_with(ANY, completion_event=None)
+    mock_store.load.assert_not_called()
+
+
+def test_distributed_map_run_arn_parses_as_a_run_arn_of_the_parent(dmap_runner):
+    runner = dmap_runner()
+    parent = _parent_with_dmap(runner.store, _dmap_options())
+
+    run = runner.executor._create_distributed_map_run(  # noqa: SLF001
+        parent.durable_execution_arn, "dmap-1"
+    )
+
+    assert run is not None
+    assert run.execution_arn == parent.durable_execution_arn
+    parsed = DistributedMapRunArn.from_arn(run.run_arn)
+    assert parsed is not None
+    assert parsed.durable_execution_arn == PARENT_DURABLE_EXECUTION_ARN
+    assert parsed.run_id == run.run_arn.rpartition("/")[2]
+    assert parsed.to_arn() == run.run_arn
+
+
+def test_distributed_map_run_arn_keeps_the_execution_qualifier(dmap_runner):
+    runner = dmap_runner()
+    parent = _parent_with_dmap(runner.store, _dmap_options())
+    parent.start_input = replace(parent.start_input, function_qualifier="prod")
+    runner.store.save(parent)
+
+    run = runner.executor._create_distributed_map_run(  # noqa: SLF001
+        parent.durable_execution_arn, "dmap-1"
+    )
+
+    assert run is not None
+    parsed = DistributedMapRunArn.from_arn(run.run_arn)
+    assert parsed is not None
+    assert parsed.durable_execution_arn.startswith(
+        f"{parent.function_arn('us-west-2')}/durable-execution/"
+    )
+
+
+def test_distributed_map_run_succeeds_and_reinvokes_the_parent(dmap_runner):
+    runner = dmap_runner()
+    options = _dmap_options()
+    parent = _parent_with_dmap(runner.store, options)
+    assert _dmap_event_types(runner.executor, parent) == []
+
+    runner.run(parent, options)
+
+    operation = _dmap_operation(runner.store, parent)
+    assert operation.status is OperationStatus.SUCCEEDED
+    details = operation.distributed_map_details
+    assert details.distributed_map_run_arn.startswith(
+        f"{PARENT_DURABLE_EXECUTION_ARN}/distributed-map-run/"
+    )
+    assert (details.success_count, details.failure_count) == (2, 0)
+    assert details.source_exhausted is True
+    assert [item.output for item in details.results] == ["1", "4"]
+    assert runner.reinvoked == [parent.durable_execution_arn]
+    assert _dmap_event_types(runner.executor, parent) == [
+        "DistributedMapStarted",
+        "DistributedMapSucceeded",
+    ]
+
+
+def test_the_run_closes_before_the_parents_lane_applies_the_completion(dmap_runner):
+    in_call = threading.Event()
+    release_call = threading.Event()
+    release_lane = threading.Event()
+
+    def item(value: int, item_ctx: Any) -> int:
+        in_call.set()
+        release_call.wait(5)
+        return value
+
+    runner = dmap_runner(
+        {"square": lambda e, c: process_distributed_map_items(e, item)}
+    )
+    options = _dmap_options(items=("1",))
+    parent = _parent_with_dmap(runner.store, options)
+    arn = parent.durable_execution_arn
+    try:
+        asyncio.run(_scheduled_run(runner.executor, arn, "dmap-1", options)())
+        assert in_call.wait(5)
+        # Hold the parent's lane, so the completion waits behind this task.
+        runner.executor._registry.submit(  # noqa: SLF001
+            arn, CallableTask(lambda: release_lane.wait(5))
+        )
+        release_call.set()
+
+        runs = runner.executor._distributed_map_runs  # noqa: SLF001
+        deadline = time.monotonic() + 5
+        while runs._runs and time.monotonic() < deadline:  # noqa: SLF001
+            time.sleep(0.01)
+        # The run closed and removed its lane. The completion is not applied yet.
+        assert not runs._runs  # noqa: SLF001
+        assert _dmap_operation(runner.store, parent).status is OperationStatus.STARTED
+        assert runner.reinvoked == []
+
+        release_lane.set()
+        runner.wait_until_closed(parent)
+    finally:
+        release_call.set()
+        release_lane.set()
+
+    assert _dmap_operation(runner.store, parent).status is OperationStatus.SUCCEEDED
+    assert runner.reinvoked == [arn]
+
+
+def _dmap_started_details(executor: Executor, parent: Execution):
+    history = executor.get_execution_history(
+        parent.durable_execution_arn, include_execution_data=True
+    )
+    return next(
+        e.distributed_map_started_details
+        for e in history.events
+        if e.event_type == "DistributedMapStarted"
+    )
+
+
+def test_distributed_map_started_reports_requested_values_without_local_runner_caps(
+    dmap_runner,
+):
+    runner = dmap_runner()
+    options = _dmap_options(items=("1", "2", "3"), max_concurrency=8)
+    parent = _parent_with_dmap(runner.store, options)
+    runner.run(parent, options)
+
+    started = _dmap_started_details(runner.executor, parent)
+
+    assert started.max_concurrency == 8
+    assert started.source.max_items_to_read is None
+    assert "MaxItemsToRead" not in started.to_dict()["Source"]
+
+
+def test_distributed_map_started_renders_before_the_run_ends(dmap_runner):
+    runner = dmap_runner()
+    parent = _parent_with_dmap(runner.store, _dmap_options())
+
+    run = runner.executor._create_distributed_map_run(  # noqa: SLF001
+        parent.durable_execution_arn, "dmap-1"
+    )
+
+    assert run is not None
+    operation = _dmap_operation(runner.store, parent)
+    assert operation.status is OperationStatus.STARTED
+    assert operation.start_timestamp == DMAP_CHECKPOINT_TIME
+    assert run.started_at > DMAP_CHECKPOINT_TIME
+    history = runner.executor.get_execution_history(parent.durable_execution_arn)
+    [started] = [e for e in history.events if e.event_type == "DistributedMapStarted"]
+    assert started.event_timestamp == run.started_at
+
+
+def test_distributed_map_start_error_before_the_run_fails_without_a_run(dmap_runner):
+    runner = dmap_runner()
+    options = _dmap_options()
+    parent = _parent_with_dmap(runner.store, options)
+
+    with patch.object(
+        runner.executor,
+        "_create_distributed_map_run",
+        side_effect=RuntimeError("store defect"),
+    ):
+        asyncio.run(
+            _scheduled_run(
+                runner.executor, parent.durable_execution_arn, "dmap-1", options
+            )()
+        )
+
+    operation = _dmap_operation(runner.store, parent)
+    details = operation.distributed_map_details
+    assert operation.status is OperationStatus.FAILED
+    assert details.distributed_map_run_arn is None
+    assert details.source_exhausted is None
+    assert details.total_count is None
+    assert (details.success_count, details.failure_count) == (0, 0)
+    assert details.read_count == 0
+    assert details.error.type == "InternalError"
+    assert re.fullmatch(
+        re.escape(INTERNAL_ERROR_MESSAGE) + r" \(RequestId: [0-9a-f-]{36}\)",
+        details.error.message,
+    )
+    assert runner.reinvoked == [parent.durable_execution_arn]
+
+
+def test_distributed_map_engine_start_error_fails_as_internal_error(dmap_runner):
+    runner = dmap_runner()
+    options = _dmap_options()
+    parent = _parent_with_dmap(runner.store, options)
+    reader_pools: list[Any] = []
+    run_arns: list[str] = []
+
+    def failing_engine(*args: Any, **kwargs: Any) -> Any:
+        reader_pools.append(kwargs["reader_pool"])
+        run_arns.append(args[0].run.run_arn)
+        msg = "engine defect"
+        raise RuntimeError(msg)
+
+    with patch(
+        "aws_durable_execution_sdk_python_testing.executor.DistributedMapEngine",
+        side_effect=failing_engine,
+    ):
+        runner.run(parent, options)
+
+    operation = _dmap_operation(runner.store, parent)
+    details = operation.distributed_map_details
+    assert operation.status is OperationStatus.FAILED
+    assert details.error.type == "InternalError"
+    assert re.fullmatch(
+        re.escape(INTERNAL_ERROR_MESSAGE) + r" \(RequestId: [0-9a-f-]{36}\)",
+        details.error.message,
+    )
+    (run_arn,) = run_arns
+    assert details.distributed_map_run_arn
+    assert details.distributed_map_run_arn == run_arn
+    assert runner.reinvoked == [parent.durable_execution_arn]
+    assert not runner.executor._distributed_map_runs._runs  # noqa: SLF001
+    assert not runner.executor._distributed_map_reader_pools  # noqa: SLF001
+    (reader_pool,) = reader_pools
+    assert _is_shut_down(reader_pool)
+
+
+def test_distributed_map_completion_error_is_not_retried(dmap_runner):
+    runner = dmap_runner()
+    options = _dmap_options()
+    parent = _parent_with_dmap(runner.store, options)
+    calls: list[str] = []
+
+    def fail(*args: Any) -> bool:
+        calls.append("apply")
+        msg = "store defect"
+        raise RuntimeError(msg)
+
+    with patch.object(runner.executor, "_apply_distributed_map_completion", fail):
+        runner.run(parent, options)
+
+    assert calls == ["apply"]
+    assert _dmap_operation(runner.store, parent).status is OperationStatus.STARTED
+    assert runner.reinvoked == []
+
+
+def test_distributed_map_run_fails_on_failure_tolerance(dmap_runner):
+    runner = dmap_runner({"square": _always_fails})
+    options = _dmap_options(
+        completion=DistributedMapCompletionConfig(tolerated_failure_count=0)
+    )
+    parent = _parent_with_dmap(runner.store, options)
+
+    runner.run(parent, options)
+
+    operation = _dmap_operation(runner.store, parent)
+    assert operation.status is OperationStatus.FAILED
+    assert operation.distributed_map_details.error.type == "FailureToleranceExceeded"
+    assert operation.distributed_map_details.distributed_map_run_arn is not None
+    assert runner.reinvoked == [parent.durable_execution_arn]
+    assert _dmap_event_types(runner.executor, parent) == [
+        "DistributedMapStarted",
+        "DistributedMapFailed",
+    ]
+
+
+@pytest.mark.parametrize("with_adapter", [True, False])
+def test_distributed_map_unknown_processor_fails_with_lambdas_not_found_error(
+    dmap_runner, with_adapter
+):
+    runner = dmap_runner(with_adapter=with_adapter)
+    options = _dmap_options(processor="missing")
+    parent = _parent_with_dmap(runner.store, options)
+
+    runner.run(parent, options)
+
+    operation = _dmap_operation(runner.store, parent)
+    assert operation.status is OperationStatus.FAILED
+    assert operation.distributed_map_details.error.type == "ProcessorInvocationFailed"
+    assert operation.distributed_map_details.error.message == (
+        "The distributed map run could not invoke the processor function: "
+        "ResourceNotFoundException: Function not found: "
+        "arn:aws:lambda:us-west-2:123456789012:function:missing"
+    )
+
+
+def test_distributed_map_unexpected_engine_error_fails_as_internal_error(dmap_runner):
+    runner = dmap_runner()
+    options = _dmap_options()
+    parent = _parent_with_dmap(runner.store, options)
+
+    with patch.object(
+        DistributedMapEngine, "_pass_events", side_effect=RuntimeError("engine defect")
+    ):
+        runner.run(parent, options)
+
+    operation = _dmap_operation(runner.store, parent)
+    details = operation.distributed_map_details
+    assert operation.status is OperationStatus.FAILED
+    assert details.error == ErrorObject(
+        message=INTERNAL_ERROR_MESSAGE,
+        type="InternalError",
+        data=None,
+        stack_trace=None,
+    )
+    assert details.distributed_map_run_arn is not None
+    assert details.source_exhausted is False
+
+
+def test_distributed_map_is_not_started_for_a_completed_parent(dmap_runner):
+    calls: list[Any] = []
+    runner = dmap_runner({"square": lambda e, c: calls.append(e)})
+    options = _dmap_options()
+    parent = _parent_with_dmap(runner.store, options)
+    parent.complete_success("done")
+    runner.store.save(parent)
+
+    asyncio.run(
+        _scheduled_run(
+            runner.executor, parent.durable_execution_arn, "dmap-1", options
+        )()
+    )
+
+    assert _dmap_operation(runner.store, parent).status is OperationStatus.PENDING
+    assert calls == []
+    assert runner.reinvoked == []
+
+
+_PARENT_ENDS: dict[str, Any] = {
+    "succeeds": lambda executor, arn: executor.complete_execution(arn, "done"),
+    "fails": lambda executor, arn: executor.fail_execution(
+        arn, ErrorObject.from_message("parent failed")
+    ),
+    "times_out": lambda executor, arn: executor.on_timed_out(
+        arn, ErrorObject.from_message("parent timed out")
+    ),
+    "is_stopped": lambda executor, arn: executor.stop_execution(arn),
+}
+
+
+def _blocking_processor(entered: threading.Event, release: threading.Event):
+    processed: list[int] = []
+
+    def block_item(item: int, item_ctx: Any) -> int:
+        entered.set()
+        assert release.wait(5)
+        processed.append(item)
+        return item
+
+    def blocking(event: dict, context: Any) -> dict:
+        return process_distributed_map_items(event, block_item)
+
+    return blocking, processed
+
+
+def _record_outcomes(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
+    """Record every outcome a run's Close builds, delivered or dropped."""
+    from aws_durable_execution_sdk_python_testing.dmap import engine as engine_module
+
+    built: list[Any] = []
+    build = engine_module.DistributedMapRunOutcome
+
+    def record(*args: Any, **kwargs: Any) -> Any:
+        outcome = build(*args, **kwargs)
+        built.append(outcome)
+        return outcome
+
+    monkeypatch.setattr(engine_module, "DistributedMapRunOutcome", record)
+    return built
+
+
+@pytest.mark.parametrize("end_parent", _PARENT_ENDS.values(), ids=_PARENT_ENDS.keys())
+@pytest.mark.parametrize(
+    ("items", "expected"),
+    [(("1", "2"), OperationStatus.STOPPED), (("1",), OperationStatus.SUCCEEDED)],
+    ids=["stopped", "nothing-prevented"],
+)
+def test_parent_end_stops_its_map_run_and_drops_the_outcome(
+    dmap_runner, monkeypatch, end_parent, items, expected
+):
+    built = _record_outcomes(monkeypatch)
+    entered, release = threading.Event(), threading.Event()
+    blocking, processed = _blocking_processor(entered, release)
+    runner = dmap_runner({"square": blocking})
+    options = _dmap_options(items=items)
+    parent = _parent_with_dmap(runner.store, options)
+    try:
+        asyncio.run(
+            _scheduled_run(
+                runner.executor, parent.durable_execution_arn, "dmap-1", options
+            )()
+        )
+        assert entered.wait(5)
+        runs = runner.executor._distributed_map_runs  # noqa: SLF001
+        (run,) = runs._runs.values()  # noqa: SLF001
+        lane, engine = run.lane, run.engine
+
+        end_parent(runner.executor, parent.durable_execution_arn)
+        deadline = time.monotonic() + 5
+        while not engine.state.parent_ended and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert engine.state.parent_ended
+        release.set()
+        # A run of an ended parent closes without a finish, so the test joins its lane.
+        lane._thread.join(5)  # noqa: SLF001 - the lane stops without waiting
+    finally:
+        release.set()
+    assert not lane.is_running()
+
+    # The call in flight finished. The second item never started.
+    assert processed == [1]
+    assert [o.status for o in built] == [expected]
+    error = built[0].details.error
+    if expected is OperationStatus.STOPPED:
+        assert (error.type, error.message) == (
+            "ParentExecutionEnded",
+            "The distributed map run stopped because its parent durable execution "
+            "ended.",
+        )
+    else:
+        assert error is None
+    # The parent is closed, so the outcome was dropped.
+    assert _dmap_operation(runner.store, parent).status is OperationStatus.STARTED
+    assert _dmap_event_types(runner.executor, parent) == ["DistributedMapStarted"]
+    assert runner.reinvoked == []
+
+
+def test_shutdown_stops_a_map_run_and_applies_nothing(dmap_runner):
+    entered = threading.Event()
+    release = threading.Event()
+
+    def block_item(item: int, item_ctx: Any) -> int:
+        entered.set()
+        release.wait(5)
+        return item
+
+    def blocking(event: dict, context: Any) -> dict:
+        return process_distributed_map_items(event, block_item)
+
+    runner = dmap_runner({"square": blocking})
+    options = _dmap_options()
+    parent = _parent_with_dmap(runner.store, options)
+    asyncio.run(
+        _scheduled_run(
+            runner.executor, parent.durable_execution_arn, "dmap-1", options
+        )()
+    )
+    assert entered.wait(5)
+    runs = runner.executor._distributed_map_runs  # noqa: SLF001
+    (run,) = runs._runs.values()  # noqa: SLF001
+    engine = run.engine
+    posted = threading.Event()
+    post = engine._post  # noqa: SLF001
+
+    def record_post(event: Any) -> None:
+        post(event)
+        posted.set()
+
+    engine._post = record_post  # noqa: SLF001
+    try:
+        runner.executor.shutdown()
+        release.set()
+        # The finished call posts its group outcome to the stopped lane.
+        assert posted.wait(5)
+    finally:
+        release.set()
+
+    assert _dmap_operation(runner.store, parent).status is OperationStatus.STARTED
+    assert runner.reinvoked == []
+
+
+def test_map_run_coroutine_after_shutdown_leaves_the_operation_pending(dmap_runner):
+    calls: list[Any] = []
+    runner = dmap_runner({"square": lambda e, c: calls.append(e)})
+    options = _dmap_options()
+    parent = _parent_with_dmap(runner.store, options)
+
+    runner.executor.shutdown()
+    asyncio.run(
+        _scheduled_run(
+            runner.executor, parent.durable_execution_arn, "dmap-1", options
+        )()
+    )
+
+    operation = _dmap_operation(runner.store, parent)
+    assert operation.status is OperationStatus.PENDING
+    assert operation.distributed_map_details is None
+    assert calls == []
+    assert not runner.executor._distributed_map_runs._runs  # noqa: SLF001
+
+
+def test_an_engine_start_after_shutdown_creates_no_lane(dmap_runner):
+    runner = dmap_runner()
+    options = _dmap_options()
+    parent = _parent_with_dmap(runner.store, options)
+    run = runner.executor._create_distributed_map_run(  # noqa: SLF001
+        parent.durable_execution_arn, "dmap-1"
+    )
+    assert run is not None
+    runner.executor.shutdown()
+
+    runner.executor._start_distributed_map_engine(run, "dmap-1", options)  # noqa: SLF001
+
+    assert not runner.executor._distributed_map_runs._runs  # noqa: SLF001
+    assert not runner.executor._distributed_map_reader_pools  # noqa: SLF001
+
+
+def test_a_shutdown_after_the_reader_pool_is_registered_leaves_no_lane(
+    dmap_runner, monkeypatch
+):
+    runner = dmap_runner()
+    executor = runner.executor
+    options = _dmap_options()
+    parent = _parent_with_dmap(runner.store, options)
+    run = executor._create_distributed_map_run(  # noqa: SLF001
+        parent.durable_execution_arn, "dmap-1"
+    )
+    assert run is not None
+    runs = executor._distributed_map_runs  # noqa: SLF001
+    real_start = runs.start
+    paused = threading.Event()
+    release = threading.Event()
+    captured: list[Any] = []
+    started: list[bool] = []
+
+    def paused_start(*args: Any) -> bool:
+        captured.extend(executor._distributed_map_reader_pools.values())  # noqa: SLF001
+        paused.set()
+        assert release.wait(5)
+        started.append(real_start(*args))
+        return started[-1]
+
+    monkeypatch.setattr(runs, "start", paused_start)
+    starter = threading.Thread(
+        target=executor._start_distributed_map_engine,  # noqa: SLF001
+        args=(run, "dmap-1", options),
+    )
+    stopper = threading.Thread(target=executor.shutdown)
+    starter.start()
+    try:
+        assert paused.wait(5)
+        stopper.start()
+        stopper.join(5)
+        assert not stopper.is_alive()
+    finally:
+        # Release the paused start even when an assertion failed.
+        release.set()
+        starter.join(5)
+        if stopper.ident is not None:
+            stopper.join(5)
+    assert not starter.is_alive()
+
+    assert started == [False]
+    assert not runs._runs  # noqa: SLF001
+    assert not executor._distributed_map_reader_pools  # noqa: SLF001
+    (reader_pool,) = captured
+    assert _is_shut_down(reader_pool)
+
+
+# region Pools
+
+
+def _run_engines(runner) -> list[Any]:
+    runs = runner.executor._distributed_map_runs  # noqa: SLF001
+    with runs._lock:  # noqa: SLF001
+        return [run.engine for run in runs._runs.values()]  # noqa: SLF001
+
+
+def _record_engines(runner, seen: list[Any]) -> None:
+    for engine in _run_engines(runner):
+        if all(engine is not known for known in seen):
+            seen.append(engine)
+
+
+def _uses_target_pool(runner, engine: Any) -> bool:
+    """True when processor calls use the target pool and reads use a run's own pool."""
+    target_pool = runner.executor._target_pool  # noqa: SLF001
+    reader_pool = engine._reader_pool  # noqa: SLF001
+    return (
+        engine._processor_pool is target_pool  # noqa: SLF001
+        and reader_pool is not target_pool
+        and reader_pool.max_workers == 1
+    )
+
+
+def _is_shut_down(pool: Any) -> bool:
+    try:
+        pool.submit(lambda: None)
+    except RuntimeError:
+        return True
+    return False
+
+
+def _recording_square(runner, seen: list[Any]):
+    def processor(event: dict, context: Any) -> dict:
+        _record_engines(runner, seen)
+        return _square(event, context)
+
+    return processor
+
+
+def _barrier_processor(runner, barrier: threading.Barrier, seen: list[Any]):
+    """A processor whose items wait on ``barrier``. It records the open run engines."""
+
+    def item(value: int, item_ctx: Any) -> int:
+        _record_engines(runner, seen)
+        barrier.wait()
+        return value
+
+    def processor(event: dict, context: Any) -> dict:
+        return process_distributed_map_items(event, item)
+
+    return processor
+
+
+def _start(runner, parent: Execution, options: DistributedMapOptions) -> None:
+    asyncio.run(
+        _scheduled_run(
+            runner.executor, parent.durable_execution_arn, "dmap-1", options
+        )()
+    )
+
+
+def test_a_run_uses_max_concurrency_calls_at_once_up_to_the_target_pool_cap(
+    dmap_runner,
+):
+    runner = dmap_runner()
+    cap = runner.executor._target_pool.max_workers  # noqa: SLF001
+    barrier = threading.Barrier(cap, timeout=4)
+    seen: list[Any] = []
+    runner.registry.register(
+        "square", _barrier_processor(runner, barrier, seen), is_durable=False
+    )
+    options = _dmap_options(
+        items=tuple(str(i) for i in range(cap)), max_concurrency=cap
+    )
+    parent = _parent_with_dmap(runner.store, options)
+
+    try:
+        _start(runner, parent, options)
+        runner.wait_until_closed(parent, timeout=20)
+        broken = barrier.broken
+    finally:
+        barrier.abort()
+
+    details = _dmap_operation(runner.store, parent).distributed_map_details
+    assert (details.success_count, details.failure_count) == (cap, 0)
+    assert not broken
+    (engine,) = seen
+    assert _uses_target_pool(runner, engine)
+    # Close leaves the executor's pool running.
+    assert runner.executor._target_pool.submit(lambda: 1).result(timeout=5) == 1  # noqa: SLF001
+
+
+def test_in_process_batch_calls_run_on_the_handler_thread(dmap_runner):
+    threads: list[str] = []
+
+    def record(event: dict, context: Any) -> dict:
+        threads.append(threading.current_thread().name)
+        return _square(event, context)
+
+    runner = dmap_runner({"square": record})
+    options = _dmap_options()
+    parent = _parent_with_dmap(runner.store, options)
+
+    runner.run(parent, options)
+
+    # The in-process handler runs on its own thread, started by a pool worker.
+    assert all(name == "durable-distributed-map-function" for name in threads)
+    assert _dmap_operation(runner.store, parent).status is OperationStatus.SUCCEEDED
+
+
+def test_two_runs_on_one_executor_share_its_target_pool(dmap_runner):
+    # Two runs of 2 pass one barrier of 4, so both ran at once on one pool.
+    barrier = threading.Barrier(4, timeout=4)
+    seen: list[Any] = []
+    runner = dmap_runner()
+    runner.registry.register(
+        "square", _barrier_processor(runner, barrier, seen), is_durable=False
+    )
+    options = _dmap_options(items=("1", "2"), max_concurrency=2)
+    parents = [
+        _parent_with_dmap(runner.store, options, invocation_id=f"inv-{i}")
+        for i in range(2)
+    ]
+    try:
+        for parent in parents:
+            _start(runner, parent, options)
+        for parent in parents:
+            runner.wait_until_closed(parent, timeout=30)
+        broken = barrier.broken
+    finally:
+        barrier.abort()
+
+    assert not broken
+    assert len(seen) == 2
+    assert all(_uses_target_pool(runner, engine) for engine in seen)
+    assert seen[0]._reader_pool is not seen[1]._reader_pool  # noqa: SLF001
+    for parent in parents:
+        operation = _dmap_operation(runner.store, parent)
+        assert operation.status is OperationStatus.SUCCEEDED
+        details = operation.distributed_map_details
+        assert (details.success_count, details.failure_count) == (2, 0)
+
+
+def test_a_runs_reader_pool_is_shut_down_when_the_run_closes(dmap_runner):
+    seen: list[Any] = []
+    runner = dmap_runner()
+    runner.registry.register(
+        "square", _recording_square(runner, seen), is_durable=False
+    )
+    options = _dmap_options()
+    parent = _parent_with_dmap(runner.store, options)
+
+    runner.run(parent, options)
+
+    assert _dmap_operation(runner.store, parent).status is OperationStatus.SUCCEEDED
+    (engine,) = seen
+    assert _is_shut_down(engine._reader_pool)  # noqa: SLF001
+    assert not runner.executor._distributed_map_reader_pools  # noqa: SLF001
+    assert not _is_shut_down(runner.executor._target_pool)  # noqa: SLF001
+
+
+def test_shutdown_shuts_down_the_reader_pool_of_an_open_run(dmap_runner):
+    entered = threading.Event()
+    release = threading.Event()
+    seen: list[Any] = []
+    runner = dmap_runner()
+
+    def block_item(item: int, item_ctx: Any) -> int:
+        _record_engines(runner, seen)
+        entered.set()
+        release.wait(5)
+        return item
+
+    runner.registry.register(
+        "square",
+        lambda event, context: process_distributed_map_items(event, block_item),
+        is_durable=False,
+    )
+    options = _dmap_options()
+    parent = _parent_with_dmap(runner.store, options)
+    try:
+        _start(runner, parent, options)
+        assert entered.wait(5)
+        (engine,) = seen
+        assert not _is_shut_down(engine._reader_pool)  # noqa: SLF001
+
+        runner.executor.shutdown()
+        release.set()
+    finally:
+        release.set()
+
+    assert _is_shut_down(engine._reader_pool)  # noqa: SLF001
+    assert not runner.executor._distributed_map_reader_pools  # noqa: SLF001
+
+
+def test_preflight_runs_while_every_target_pool_worker_is_busy(dmap_runner):
+    runner = dmap_runner()
+    target_pool = runner.executor._target_pool  # noqa: SLF001
+    started = threading.Semaphore(0)
+    release = threading.Event()
+
+    def hold_worker() -> None:
+        started.release()
+        release.wait(10)
+
+    preflight_threads: list[str] = []
+    preflight_ran = threading.Event()
+    real_preflight = engine_module.run_preflight
+
+    def recording_preflight(*args: Any) -> Any:
+        preflight_threads.append(threading.current_thread().name)
+        preflight_ran.set()
+        return real_preflight(*args)
+
+    options = _dmap_options()
+    parent = _parent_with_dmap(runner.store, options)
+    try:
+        for _ in range(target_pool.max_workers):
+            target_pool.submit(hold_worker)
+        for _ in range(target_pool.max_workers):
+            assert started.acquire(timeout=5)
+        with patch.object(engine_module, "run_preflight", recording_preflight):
+            _start(runner, parent, options)
+            assert preflight_ran.wait(5)
+    finally:
+        release.set()
+    runner.wait_until_closed(parent)
+
+    assert preflight_threads == ["durable-distributed-map-reader_0"]
+    assert _dmap_operation(runner.store, parent).status is OperationStatus.SUCCEEDED
+
+
+# endregion
+
+# endregion
+
+
+# region Distributed map reader executions and child name holders
+
+
+def _dmap_executor() -> Executor:
+    return Executor(InMemoryExecutionStore(), Mock(), Mock(), Mock())
+
+
+def _reader_start() -> Any:
+    from aws_durable_execution_sdk_python_testing.dmap.activities import ReaderStart
+    from aws_durable_execution_sdk_python_testing.function_targets import (
+        FunctionConfig,
+        parse_function_target,
+    )
+
+    return ReaderStart(
+        target=parse_function_target("reader:1"),
+        config=FunctionConfig(is_durable=True, execution_timeout_seconds=900),
+        payload='{"maxItemsPerPage":1}',
+        account_id="123456789012",
+    )
+
+
+class _SetEvent:
+    def __init__(self) -> None:
+        self.removed = False
+
+    def wait(self, timeout: float | None = None, *, clear_on_set: bool = True) -> bool:
+        assert clear_on_set is False
+        return True
+
+    def remove(self) -> None:
+        self.removed = True
+
+
+def test_a_reader_execution_after_shutdown_creates_nothing() -> None:
+    executor = _dmap_executor()
+    executor.shutdown()
+
+    end = executor._run_distributed_map_reader(  # noqa: SLF001
+        "parent", _reader_start(), threading.Event()
+    )
+    assert end is None
+    assert executor._store.list_all() == []  # noqa: SLF001
+
+
+def test_a_reader_execution_is_pinned_to_the_parent_endpoint_and_launched(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    invoker = Mock()
+    executor = Executor(InMemoryExecutionStore(), Mock(), invoker, Mock())
+    launched: list[tuple[str, int]] = []
+    events: dict[str, Any] = executor._completion_events  # noqa: SLF001
+    event = _SetEvent()
+
+    def launch(execution: Execution, timeout: int) -> None:
+        launched.append((execution.durable_execution_arn, timeout))
+        events[execution.durable_execution_arn] = event
+
+    monkeypatch.setattr(executor, "_launch_execution", launch)
+    end = executor._run_distributed_map_reader(  # noqa: SLF001
+        "parent", _reader_start(), threading.Event()
+    )
+
+    (reader,) = executor._store.list_all()  # noqa: SLF001
+    arn = reader.durable_execution_arn
+    assert launched == [(arn, 900)]
+    invoker.inherit_endpoint.assert_called_once_with(arn, "parent")
+    assert reader.start_input.function_qualifier == "1"
+    assert reader.parent_execution_arn is None
+    assert end is not None
+    assert end.status == "RUNNING"
+    # The ended reader's event leaves the scheduler.
+    assert event.removed
+
+
+def test_a_reader_execution_wait_returns_none_once_the_stop_flag_is_set(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    executor = _dmap_executor()
+    stop_flag = threading.Event()
+    events: dict[str, Any] = executor._completion_events  # noqa: SLF001
+
+    class _NeverSet:
+        def wait(
+            self, timeout: float | None = None, *, clear_on_set: bool = True
+        ) -> bool:
+            stop_flag.set()
+            return False
+
+    def launch(execution: Execution, timeout: int) -> None:
+        events[execution.durable_execution_arn] = _NeverSet()
+
+    monkeypatch.setattr(executor, "_launch_execution", launch)
+
+    end = executor._run_distributed_map_reader(  # noqa: SLF001
+        "parent", _reader_start(), stop_flag
+    )
+    assert end is None
+
+
+def test_a_reader_execution_wait_returns_none_once_the_runner_is_closing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    executor = _dmap_executor()
+    events: dict[str, Any] = executor._completion_events  # noqa: SLF001
+
+    waits: list[float | None] = []
+
+    class _NeverSet:
+        def wait(
+            self, timeout: float | None = None, *, clear_on_set: bool = True
+        ) -> bool:
+            # The runner starts closing while the reader execution runs.
+            waits.append(timeout)
+            assert len(waits) == 1, "the wait did not end once the runner was closing"
+            executor._closing = True  # noqa: SLF001
+            return False
+
+    def launch(execution: Execution, timeout: int) -> None:
+        events[execution.durable_execution_arn] = _NeverSet()
+
+    monkeypatch.setattr(executor, "_launch_execution", launch)
+
+    end = executor._run_distributed_map_reader(  # noqa: SLF001
+        "parent", _reader_start(), threading.Event()
+    )
+    assert end is None
+
+
+def _child_start(name: str = "child-name") -> Any:
+    from aws_durable_execution_sdk_python_testing.dmap.activities import ChildStart
+    from aws_durable_execution_sdk_python_testing.function_targets import (
+        FunctionConfig,
+        parse_function_target,
+    )
+
+    return ChildStart(
+        target=parse_function_target("processor"),
+        config=FunctionConfig(is_durable=True),
+        execution_name=name,
+        payload="{}",
+        account_id="123456789012",
+        batch=0,
+        attempt=1,
+    )
+
+
+def _holder(executor: Executor, function_name: str, name: str) -> str:
+    return executor._create_execution(  # noqa: SLF001
+        StartDurableExecutionInput(
+            account_id="123456789012",
+            function_name=function_name,
+            function_qualifier="$LATEST",
+            execution_name=name,
+            execution_timeout_seconds=60,
+            execution_retention_period_days=1,
+        )
+    ).durable_execution_arn
+
+
+def test_a_child_name_held_by_another_execution_is_reported_and_nothing_created() -> (
+    None
+):
+    from aws_durable_execution_sdk_python_testing.dmap.activities import ChildNameHeld
+
+    executor = _dmap_executor()
+    holder = _holder(executor, "processor", "child-name")
+
+    result = executor._start_distributed_map_child("parent", "run", _child_start())  # noqa: SLF001
+
+    assert result == ChildNameHeld(holder)
+    assert len(executor._store.list_all()) == 1  # noqa: SLF001
+
+
+def test_a_child_name_held_by_this_attempts_own_child_counts_as_started() -> None:
+    from aws_durable_execution_sdk_python_testing.dmap.activities import ChildStarted
+
+    executor = _dmap_executor()
+    holder = _holder(executor, "processor", "child-name")
+    executor._distributed_map_runs._runs[("parent", "run")] = Mock()  # noqa: SLF001
+    assert executor._distributed_map_runs.register_child(holder, "parent", "run", 0, 1)  # noqa: SLF001
+
+    result = executor._start_distributed_map_child("parent", "run", _child_start())  # noqa: SLF001
+
+    assert result == ChildStarted()
+    assert len(executor._store.list_all()) == 1  # noqa: SLF001
+
+
+def test_a_child_name_of_another_function_does_not_hold_the_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from aws_durable_execution_sdk_python_testing.dmap.activities import ChildStarted
+
+    executor = _dmap_executor()
+    _holder(executor, "other-function", "child-name")
+    executor._distributed_map_runs._runs[("parent", "run")] = Mock()  # noqa: SLF001
+    monkeypatch.setattr(executor, "_launch_execution", Mock())
+
+    result = executor._start_distributed_map_child("parent", "run", _child_start())  # noqa: SLF001
+
+    assert isinstance(result, ChildStarted)
+    assert len(executor._store.list_all()) == 2  # noqa: SLF001
+
+
+# endregion

@@ -23,6 +23,8 @@ from aws_durable_execution_sdk_python.execution import (
     durable_execution,
 )
 from aws_durable_execution_sdk_python.lambda_service import (
+    DistributedMapDetails,
+    DistributedMapResultItem,
     ErrorObject,
     OperationPayload,
     OperationStatus,
@@ -52,6 +54,12 @@ from aws_durable_execution_sdk_python_testing.child_dispatcher import (
     FunctionRegistry,
     InProcessChildDispatcher,
     UnconfiguredChildDispatcher,
+)
+from aws_durable_execution_sdk_python_testing.dmap.invoker import (
+    DistributedMapFunctions,
+    EndpointDistributedMapFunctions,
+    FunctionCall,
+    InProcessDistributedMapFunctions,
 )
 from aws_durable_execution_sdk_python_testing.executor import Executor
 from aws_durable_execution_sdk_python_testing.execution import ExecutionStatus
@@ -258,6 +266,9 @@ class ContextOperation(Operation):
     def get_invoke(self, name: str) -> InvokeOperation:
         return cast(InvokeOperation, self.get_operation_by_name(name))
 
+    def get_distributed_map(self, name: str) -> DistributedMapOperation:
+        return cast(DistributedMapOperation, self.get_operation_by_name(name))
+
     def get_execution(self, name: str) -> ExecutionOperation:
         return cast(ExecutionOperation, self.get_operation_by_name(name))
 
@@ -412,6 +423,50 @@ class InvokeOperation(Operation):
         )
 
 
+@dataclass(frozen=True)
+class DistributedMapOperation(Operation):
+    distributed_map_run_arn: str | None = None
+    source_exhausted: bool | None = None
+    total_count: int | None = None
+    success_count: int | None = None
+    failure_count: int | None = None
+    read_count: int | None = None
+    error: ErrorObject | None = None
+    results: list[DistributedMapResultItem] | None = None
+
+    @staticmethod
+    def from_svc_operation(
+        operation: SvcOperation,
+        all_operations: list[SvcOperation] | None = None,  # noqa: ARG004
+    ) -> DistributedMapOperation:
+        if operation.operation_type != OperationType.DISTRIBUTED_MAP:
+            msg: str = (
+                f"Expected DISTRIBUTED_MAP operation, got {operation.operation_type}"
+            )
+            raise InvalidParameterValueException(msg)
+        details: DistributedMapDetails = (
+            operation.distributed_map_details or DistributedMapDetails()
+        )
+        return DistributedMapOperation(
+            operation_id=operation.operation_id,
+            operation_type=operation.operation_type,
+            status=operation.status,
+            parent_id=operation.parent_id,
+            name=operation.name,
+            sub_type=operation.sub_type,
+            start_timestamp=operation.start_timestamp,
+            end_timestamp=operation.end_timestamp,
+            distributed_map_run_arn=details.distributed_map_run_arn,
+            source_exhausted=details.source_exhausted,
+            total_count=details.total_count,
+            success_count=details.success_count,
+            failure_count=details.failure_count,
+            read_count=details.read_count,
+            error=details.error,
+            results=details.results,
+        )
+
+
 OPERATION_FACTORIES: MutableMapping[OperationType, type[OperationFactory]] = {
     OperationType.EXECUTION: ExecutionOperation,
     OperationType.CONTEXT: ContextOperation,
@@ -419,6 +474,7 @@ OPERATION_FACTORIES: MutableMapping[OperationType, type[OperationFactory]] = {
     OperationType.WAIT: WaitOperation,
     OperationType.CHAINED_INVOKE: InvokeOperation,
     OperationType.CALLBACK: CallbackOperation,
+    OperationType.DISTRIBUTED_MAP: DistributedMapOperation,
 }
 
 
@@ -579,18 +635,6 @@ class DurableFunctionTestResult:
         try:
             svc_operations = events_to_operations(history_response.events)
         except Exception as e:
-            # A distributed map event is rejected because the testing library
-            # does not model distributed maps yet. Dropping every operation and
-            # still reporting the execution's status would show the caller a
-            # succeeded execution with no distributed map operation at all, so
-            # this one case fails instead. Any other unknown event keeps the
-            # existing behaviour, because callers may rely on it.
-            if any(
-                event.event_type.startswith("DistributedMap")
-                for event in history_response.events
-            ):
-                msg = "Distributed map is not supported by the testing library yet"
-                raise DurableFunctionsTestError(msg) from e
             logger.warning("Failed to convert events to operations: %s", e)
             svc_operations = []
 
@@ -631,6 +675,9 @@ class DurableFunctionTestResult:
 
     def get_invoke(self, name: str) -> InvokeOperation:
         return cast(InvokeOperation, self.get_operation_by_name(name))
+
+    def get_distributed_map(self, name: str) -> DistributedMapOperation:
+        return cast(DistributedMapOperation, self.get_operation_by_name(name))
 
     def get_execution(self, name: str) -> ExecutionOperation:
         return cast(ExecutionOperation, self.get_operation_by_name(name))
@@ -695,6 +742,28 @@ class DurableFunctionTestRunner:
             region=region,
         )
         self._function_registry = FunctionRegistry()
+
+        def distributed_map_context(call: FunctionCall) -> Any:
+            # The identifier as the parent wrote it, as for chained invoke.
+            target = call.target
+            identifier = (
+                target.name
+                if target.qualifier is None
+                else f"{target.name}:{target.qualifier}"
+            )
+            return create_test_lambda_context(
+                region=region,
+                account_id=call.account_id,
+                function_name=identifier,
+                tenant_id=None,
+            )
+
+        distributed_map_functions = InProcessDistributedMapFunctions(
+            self._function_registry,
+            distributed_map_context,
+            invocation_timeout_seconds=invocation_timeout,
+            clock=self._clock,
+        )
         self._executor = Executor(
             store=self._store,
             scheduler=self._scheduler,
@@ -716,6 +785,8 @@ class DurableFunctionTestRunner:
                 clock=self._clock,
             ),
             region=region,
+            distributed_map_functions=distributed_map_functions,
+            distributed_map_skip_backoffs=skip_time,
         )
 
         # Wire up observer pattern - CheckpointProcessor uses this to notify executor of state changes
@@ -1096,6 +1167,11 @@ class WebRunner:
             )
         else:
             child_dispatcher = UnconfiguredChildDispatcher()
+        distributed_map_functions: DistributedMapFunctions | None = None
+        if self._config.function_configs is not None:
+            distributed_map_functions = EndpointDistributedMapFunctions(
+                self._config.function_configs, self._invoker.unmarked_client_for
+            )
 
         # Create executor with all dependencies including checkpoint processor
         self._executor = Executor(
@@ -1109,6 +1185,8 @@ class WebRunner:
             clock=clock,
             child_dispatcher=child_dispatcher,
             region=self._config.local_runner_region,
+            distributed_map_functions=distributed_map_functions,
+            distributed_map_skip_backoffs=self._config.skip_time,
         )
 
         # Add executor as observer to the checkpoint processor

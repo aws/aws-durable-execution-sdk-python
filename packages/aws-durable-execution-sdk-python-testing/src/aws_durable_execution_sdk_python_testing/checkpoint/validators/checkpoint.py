@@ -35,6 +35,10 @@ from aws_durable_execution_sdk_python_testing.checkpoint.validators.operations.w
     WaitOperationValidator,
     VALID_ACTIONS_FOR_WAIT,
 )
+from aws_durable_execution_sdk_python_testing.checkpoint.validators.operations.dmap import (
+    VALID_ACTIONS_FOR_DISTRIBUTED_MAP,
+    DistributedMapOperationValidator,
+)
 from aws_durable_execution_sdk_python_testing.child_dispatcher import (
     CHAINED_INVOKE_INPUT_TOO_LARGE_MESSAGE,
     CHILD_EXECUTION_OUTPUT_TOO_LARGE_MESSAGE,
@@ -42,7 +46,6 @@ from aws_durable_execution_sdk_python_testing.child_dispatcher import (
     payload_size_bytes,
 )
 from aws_durable_execution_sdk_python_testing.exceptions import (
-    DurableFunctionsTestError,
     InvalidParameterValueException,
 )
 
@@ -67,6 +70,7 @@ class CheckpointValidator:
         OperationType.CALLBACK: VALID_ACTIONS_FOR_CALLBACK,
         OperationType.CHAINED_INVOKE: VALID_ACTIONS_FOR_INVOKE,
         OperationType.EXECUTION: VALID_ACTIONS_FOR_EXECUTION,
+        OperationType.DISTRIBUTED_MAP: VALID_ACTIONS_FOR_DISTRIBUTED_MAP,
     }
 
     @staticmethod
@@ -151,15 +155,6 @@ class CheckpointValidator:
         valid_actions: frozenset[OperationAction] | None = (
             CheckpointValidator._VALID_ACTIONS_BY_OPERATION_TYPE.get(operation_type)
         )
-        if operation_type is OperationType.DISTRIBUTED_MAP:
-            # The testing library does not model distributed maps yet. An
-            # InvalidParameterValueException here makes the runner invoke the
-            # handler a second time, so the caller sees a repeated invocation
-            # rather than the real cause. This error stops the run instead.
-            msg_unsupported: str = (
-                "Distributed map is not supported by the testing library yet"
-            )
-            raise DurableFunctionsTestError(msg_unsupported)
         if valid_actions is None:
             msg_unknown_op: str = "Unknown operation type."
             raise InvalidParameterValueException(msg_unknown_op)
@@ -193,6 +188,10 @@ class CheckpointValidator:
                 )
             case OperationType.EXECUTION:
                 ExecutionOperationValidator.validate(update)
+            case OperationType.DISTRIBUTED_MAP:
+                DistributedMapOperationValidator.validate(
+                    current_state, update, execution
+                )
             case _:  # pragma: no cover
                 msg: str = "Invalid operation type."
 
