@@ -1,5 +1,6 @@
 """Unit tests for config module."""
 
+import math
 from unittest.mock import Mock
 
 import pytest
@@ -19,9 +20,27 @@ from aws_durable_execution_sdk_python.config import (
     WaitForCallbackConfig,
 )
 from aws_durable_execution_sdk_python.exceptions import ValidationError
+from aws_durable_execution_sdk_python.lambda_service import (
+    DistributedMapCompletionConfig as WireCompletionConfig,
+)
 from aws_durable_execution_sdk_python.waits import (
     WaitForConditionConfig,
     WaitForConditionDecision,
+)
+from aws_durable_execution_sdk_python.config import (
+    DistributedMapCompletionConfig,
+    DistributedMapConfig,
+    DistributedMapCsvDelimiter,
+    DistributedMapDestination,
+    DistributedMapProcessor,
+    DistributedMapProcessorRetryConfig,
+    DistributedMapSource,
+    DistributedMapSourceFormat,
+    S3ListedObjectMetadataSource,
+    S3ListedObjectsSource,
+    S3ObjectSource,
+    ToleratedFailureCount,
+    ToleratedFailurePercentage,
 )
 
 
@@ -369,3 +388,257 @@ def test_configs_reject_a_sub_type_the_service_rejects(
 def test_sub_type_rejection_names_the_value() -> None:
     with pytest.raises(ValidationError, match=r"got: 'Order Charge'"):
         StepConfig(sub_type="Order Charge")
+
+
+# ==========================================================================
+# Distributed map config validation
+# ==========================================================================
+
+
+def test_expected_bucket_owner_must_be_12_digits():
+    with pytest.raises(ValidationError, match="12-digit"):
+        DistributedMapSource.s3_json_lines(
+            "s3://b/k.jsonl", expected_bucket_owner="123"
+        )
+
+
+def test_csv_delimiter_invalid_string_rejected():
+    with pytest.raises(ValidationError, match="delimiter must be one of"):
+        DistributedMapSource.s3_csv("s3://b/data.csv", delimiter="BAR")
+
+
+def test_csv_headers_duplicates_rejected():
+    with pytest.raises(ValidationError, match="duplicates"):
+        DistributedMapSource.s3_csv("s3://b/k.csv", headers=["a", "a"])
+
+
+def test_json_lines_requires_key():
+    with pytest.raises(ValidationError, match="object key"):
+        DistributedMapSource.s3_json_lines("s3://bucket-only")
+
+
+def test_timeout_non_positive_rejected():
+    with pytest.raises(ValidationError, match="timeout must be positive"):
+        DistributedMapConfig(timeout=Duration.from_seconds(0))
+
+
+def test_empty_function_name_rejected():
+    with pytest.raises(ValidationError, match="non-empty"):
+        DistributedMapProcessor.report_batch_outcome("")
+
+
+def test_valid_function_references_accepted():
+    for ref in (
+        "my-func",
+        "my-func:PROD",
+        "123456789012:function:my-func",
+        "arn:aws:lambda:us-east-1:123456789012:function:my-func",
+        "arn:aws:lambda:us-east-1:123456789012:function:my-func:1",
+    ):
+        # Should not raise.
+        DistributedMapProcessor.report_batch_outcome(ref)
+
+
+def test_completion_negative_count_rejected():
+    with pytest.raises(ValidationError, match="non-negative"):
+        ToleratedFailureCount(tolerated_failure_count=-1)
+
+
+def test_completion_percentage_out_of_range_rejected():
+    with pytest.raises(ValidationError, match="between 0 and 100"):
+        ToleratedFailurePercentage(tolerated_failure_percentage=150)
+
+
+def test_completion_fractional_percentage_accepted():
+    """The service's percentage is a number, so a fraction reaches the wire unchanged."""
+    config = ToleratedFailurePercentage(tolerated_failure_percentage=12.5)
+    assert config.tolerated_failure_percentage == 12.5
+    wire = WireCompletionConfig.from_config(config)
+    assert wire.to_dict()["ToleratedFailurePercentage"] == 12.5
+
+
+@pytest.mark.parametrize(
+    "percentage",
+    [math.nan, math.inf, -math.inf],
+    ids=["nan", "inf", "-inf"],
+)
+def test_completion_non_finite_percentage_rejected(percentage):
+    """The range check rejects these, since every comparison against NaN is False."""
+    with pytest.raises(ValidationError, match="between 0 and 100"):
+        ToleratedFailurePercentage(tolerated_failure_percentage=percentage)
+
+
+def test_completion_sample_size_below_one_rejected():
+    with pytest.raises(ValidationError, match="at least 1"):
+        ToleratedFailurePercentage(
+            tolerated_failure_percentage=5, minimum_sample_size=0
+        )
+
+
+def test_completion_failure_count_factory():
+    assert DistributedMapCompletionConfig.failure_count(3).tolerated_failure_count == 3
+
+
+def test_max_items_below_one_rejected():
+    with pytest.raises(ValidationError, match="max_items must be at least 1"):
+        DistributedMapSource.s3_json_lines("s3://b/k.jsonl", max_items=0)
+
+
+def test_csv_requires_object_key():
+    with pytest.raises(ValidationError, match="csv requires an S3 object key"):
+        DistributedMapSource.s3_csv("s3://bucket")
+
+
+def test_json_array_requires_key():
+    with pytest.raises(
+        ValidationError, match="s3_json_array requires an S3 object key"
+    ):
+        DistributedMapSource.s3_json_array("s3://bucket-only")
+
+
+_FORMAT = DistributedMapSourceFormat
+_COMMA = DistributedMapCsvDelimiter.COMMA
+
+
+@pytest.mark.parametrize(
+    ("factory", "uri", "expected"),
+    [
+        (
+            DistributedMapSource.s3_json_lines,
+            "s3://b/k",
+            S3ObjectSource("b", "k", fmt=_FORMAT.JSON_LINES),
+        ),
+        (
+            DistributedMapSource.s3_json_array,
+            "s3://b/k",
+            S3ObjectSource("b", "k", fmt=_FORMAT.JSON_ARRAY),
+        ),
+        (
+            DistributedMapSource.s3_csv,
+            "s3://b/k",
+            S3ObjectSource("b", "k", fmt=_FORMAT.CSV, delimiter=_COMMA),
+        ),
+        (
+            DistributedMapSource.s3_objects,
+            "s3://b/p/",
+            S3ListedObjectMetadataSource("b", "p/"),
+        ),
+        (
+            DistributedMapSource.s3_flattened_json_lines,
+            "s3://b/p/",
+            S3ListedObjectsSource("b", "p/", fmt=_FORMAT.JSON_LINES),
+        ),
+        (
+            DistributedMapSource.s3_flattened_json_array,
+            "s3://b/p/",
+            S3ListedObjectsSource("b", "p/", fmt=_FORMAT.JSON_ARRAY),
+        ),
+        (
+            DistributedMapSource.s3_flattened_csv,
+            "s3://b/p/",
+            S3ListedObjectsSource("b", "p/", fmt=_FORMAT.CSV, delimiter=_COMMA),
+        ),
+    ],
+    ids=lambda value: getattr(value, "__name__", None),
+)
+def test_s3_factories_map_to_source_type_and_format(factory, uri, expected):
+    source = factory(uri)
+    assert source.definition == expected
+
+
+def test_success_destination_all_false_rejected():
+    with pytest.raises(ValidationError, match="success destination must include"):
+        DistributedMapDestination.s3_successes(
+            "s3://out/ok", include_input=False, include_output=False
+        )
+
+
+def test_failure_destination_all_false_rejected():
+    with pytest.raises(ValidationError, match="failure destination must include"):
+        DistributedMapDestination.s3_failures(
+            "s3://out/bad", include_input=False, include_error=False
+        )
+
+
+def test_invalid_s3_uri_rejected():
+    with pytest.raises(ValidationError, match="Invalid S3 URI"):
+        DistributedMapSource.s3_json_lines("s3:///key.jsonl")
+
+
+def test_non_s3_scheme_uri_rejected():
+    with pytest.raises(ValidationError, match="must start with s3://"):
+        DistributedMapSource.s3_json_lines("http://foo/bar")
+
+
+def test_csv_empty_headers_rejected():
+    with pytest.raises(ValidationError, match="must be non-empty"):
+        DistributedMapSource.s3_csv("s3://b/f.csv", headers=[])
+
+
+def test_negative_retry_attempts_rejected():
+    with pytest.raises(ValidationError, match="non-negative"):
+        DistributedMapProcessorRetryConfig(max_retry_attempts=-5)
+
+
+@pytest.mark.parametrize("attempts", ["5", "forever", "UNLIMITED", 2.5, True, False])
+def test_retry_attempts_that_is_not_an_int_or_unlimited_rejected(attempts):
+    with pytest.raises(ValidationError, match="non-negative integer"):
+        DistributedMapProcessorRetryConfig(max_retry_attempts=attempts)
+
+
+@pytest.mark.parametrize("value", [True, False])
+@pytest.mark.parametrize(
+    ("field", "build"),
+    [
+        ("tolerated_failure_count", DistributedMapCompletionConfig.failure_count),
+        (
+            "tolerated_failure_percentage",
+            DistributedMapCompletionConfig.failure_percentage,
+        ),
+        (
+            "minimum_sample_size",
+            lambda v: DistributedMapCompletionConfig.failure_percentage(
+                5, minimum_sample_size=v
+            ),
+        ),
+        (
+            "batch_size",
+            lambda v: DistributedMapProcessor.report_batch_outcome("p", batch_size=v),
+        ),
+        ("max_items", lambda v: DistributedMapSource.inline(["a"], max_items=v)),
+    ],
+    ids=lambda value: value if isinstance(value, str) else None,
+)
+def test_distributed_map_numeric_fields_reject_bool(field, build, value):
+    with pytest.raises(ValidationError, match=f"{field} must be a number, not a bool"):
+        build(value)
+
+
+def test_unlimited_retry_attempts_accepted() -> None:
+    # Annotated so mypy checks this body. The constant is the only typed call site
+    # that would catch UNLIMITED widening back to a plain str.
+    processor = DistributedMapProcessor.report_batch_outcome(
+        "p",
+        retry=DistributedMapProcessorRetryConfig(
+            max_retry_attempts=DistributedMapProcessorRetryConfig.UNLIMITED
+        ),
+    )
+    assert processor.retry is not None
+    assert (
+        processor.retry.max_retry_attempts
+        == DistributedMapProcessorRetryConfig.UNLIMITED
+    )
+
+
+def test_batch_size_below_one_rejected():
+    with pytest.raises(ValidationError, match="batch_size must be at least 1"):
+        DistributedMapProcessor.report_batch_outcome("p", batch_size=0)
+
+
+def test_durable_execution_name_prefix_empty_rejected():
+    with pytest.raises(
+        ValidationError, match="durable_execution_name_prefix must be non-empty"
+    ):
+        DistributedMapProcessor.report_batch_outcome(
+            "p", durable_execution_name_prefix=""
+        )
