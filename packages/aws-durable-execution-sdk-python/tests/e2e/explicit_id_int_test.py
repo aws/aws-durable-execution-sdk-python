@@ -4,14 +4,21 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import threading
+import time
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 from unittest.mock import Mock, patch
 
 import pytest
 
-from aws_durable_execution_sdk_python.config import Duration, StepConfig
+from aws_durable_execution_sdk_python.config import (
+    Duration,
+    StepConfig,
+    WaitForCallbackConfig,
+)
 from aws_durable_execution_sdk_python.context import (
     DurableContext,
     ExecutionContext,
@@ -22,6 +29,7 @@ from aws_durable_execution_sdk_python.exceptions import (
 from aws_durable_execution_sdk_python.execution import durable_execution
 from aws_durable_execution_sdk_python.identifier import OperationIdNamespace
 from aws_durable_execution_sdk_python.lambda_service import (
+    ErrorObject,
     Operation,
     OperationStatus,
     OperationSubType,
@@ -31,6 +39,7 @@ from aws_durable_execution_sdk_python.lambda_service import (
 from aws_durable_execution_sdk_python.plugin import (
     DurableInstrumentationPlugin,
     InvocationStartInfo,
+    OperationChangeInfo,
     OperationEndInfo,
     OperationStartInfo,
     PluginExecutor,
@@ -43,7 +52,7 @@ from aws_durable_execution_sdk_python.waits import (
 from aws_durable_execution_sdk_python_testing.runner import (
     DurableFunctionTestRunner,
 )
-from tests.serdes_test import CustomDictSerDes
+from tests.serdes_test import CustomDictSerDes, PermanentDeserializeSerDes
 from tests.test_helpers import plugin_factory
 
 
@@ -62,6 +71,23 @@ def _by_name(result: Any, name: str) -> Any:
 def _by_id(result: Any, operation_id: str) -> Any:
     return next(
         op for op in result.get_all_operations() if op.operation_id == operation_id
+    )
+
+
+def _context_with_operation(
+    operation: Operation, replay_status: ReplayStatus = ReplayStatus.REPLAY
+) -> DurableContext:
+    state = ExecutionState(
+        durable_execution_arn="arn",
+        initial_checkpoint_token="token",  # noqa: S106
+        operations={operation.operation_id: operation},
+        service_client=Mock(),
+        plugin_executor=PluginExecutor(plugins=None),
+    )
+    return DurableContext(
+        state=state,
+        execution_context=ExecutionContext(durable_execution_arn="arn"),
+        replay_status=replay_status,
     )
 
 
@@ -294,17 +320,30 @@ def test_parallel_container_uses_explicit_id_and_branches_keep_counter_ids() -> 
     )
 
 
-def test_create_callback_runs_under_explicit_id() -> None:
+def test_create_callback_runs_under_explicit_id_and_replays_callback_id() -> None:
+    invocations: list[int] = []
+    callback_ids: list[str] = []
+
     def handler(_event: Any, context: DurableContext) -> str:
+        invocations.append(1)
         callback = context._create_callback_with_explicit_id(  # noqa: SLF001
             "dag-node-callback-op", name="callback"
         )
-        return callback.callback_id
+        callback_ids.append(callback.callback_id)
+        result = callback.result()
+        return f"{callback.callback_id}:{result}"
 
     with DurableFunctionTestRunner(handler=durable_execution(handler)) as runner:
-        result = runner.run(input="{}")
+        arn = runner.run_async(input="{}")
+        callback_id = runner.wait_for_callback(arn, name="callback", timeout=60)
+        runner.send_callback_success(callback_id, b'"done"')
+        result = runner.wait_for_result(execution_arn=arn, timeout=120)
 
     assert result.status.value == "SUCCEEDED"
+    assert len(invocations) == 2
+    assert callback_ids == [callback_id, callback_id]
+    assert json.loads(result.result or "") == f'{callback_id}:"done"'
+
     callback = _by_name(result, "callback")
     assert callback.operation_id == _hashed("dag-node-callback-op")
     assert callback.operation_type is OperationType.CALLBACK
@@ -572,8 +611,12 @@ def test_explicit_id_skips_counter_replay_lookahead() -> None:
         (OperationType.STEP, OperationSubType.STEP, "other"),
     ],
 )
+@pytest.mark.parametrize("replay_status", [ReplayStatus.NEW, ReplayStatus.REPLAY])
 def test_explicit_id_replay_checks_identity(
-    operation_type: OperationType, sub_type: str, name: str
+    operation_type: OperationType,
+    sub_type: str,
+    name: str,
+    replay_status: ReplayStatus,
 ) -> None:
     operation_id = _hashed("logical")
     operation = Operation(
@@ -583,20 +626,364 @@ def test_explicit_id_replay_checks_identity(
         name=name,
         status=OperationStatus.SUCCEEDED,
     )
-    state = ExecutionState(
-        durable_execution_arn="arn",
-        initial_checkpoint_token="token",  # noqa: S106
-        operations={operation_id: operation},
-        service_client=Mock(),
-        plugin_executor=PluginExecutor(plugins=None),
-    )
-    context = DurableContext(
-        state=state,
-        execution_context=ExecutionContext(durable_execution_arn="arn"),
-        replay_status=ReplayStatus.REPLAY,
-    )
+    context = _context_with_operation(operation, replay_status)
 
     with pytest.raises(NonDeterministicExecutionError):
         context._step_with_explicit_id(  # noqa: SLF001
             "logical", lambda _step_context: "x", name="step"
         )
+
+
+class _ReplayRecorder(DurableInstrumentationPlugin):
+    def __init__(self) -> None:
+        self.invocation_starts: list[bool] = []
+        self.starts: list[tuple[str | None, bool]] = []
+        self.ends: list[tuple[str | None, bool]] = []
+        self.changes: list[list[str | None]] = []
+
+    def on_invocation_start(self, info: InvocationStartInfo) -> None:
+        self.invocation_starts.append(info.is_first_invocation)
+
+    def on_operation_start(self, info: OperationStartInfo) -> None:
+        self.starts.append((info.name, info.is_replayed))
+
+    def on_operation_end(self, info: OperationEndInfo) -> None:
+        self.ends.append((info.name, info.is_replayed))
+
+    def on_operation_change(self, info: OperationChangeInfo) -> None:
+        self.changes.append(
+            [operation.name for operation in info.updated_operations.values()]
+        )
+
+
+def test_explicit_wait_keeps_its_update_hook_after_a_normal_operation() -> None:
+    plugin = _ReplayRecorder()
+
+    def handler(_event: Any, context: DurableContext) -> str:
+        context.step(lambda _step_context: "a", name="a")
+        context._wait_with_explicit_id(  # noqa: SLF001
+            "task-e", Duration.from_seconds(1), name="e"
+        )
+        context.wait(Duration.from_seconds(1), name="tail")
+        return "done"
+
+    wrapped = durable_execution(handler, plugins=[plugin_factory(plugin)])
+    with DurableFunctionTestRunner(handler=wrapped) as runner:
+        result = runner.run(input="{}")
+
+    assert result.status.value == "SUCCEEDED"
+    assert ("e", False) in plugin.ends
+    assert any("e" in change for change in plugin.changes)
+
+
+def test_new_explicit_operation_preserves_normal_replay_state() -> None:
+    invocation = {"count": 0}
+    plugin = _ReplayRecorder()
+
+    def handler(_event: Any, context: DurableContext) -> str:
+        invocation["count"] += 1
+        if invocation["count"] > 1:
+            context._step_with_explicit_id(  # noqa: SLF001
+                "task-new", lambda _step_context: "new", name="new"
+            )
+        context.wait(Duration.from_seconds(1), name="n")
+        context.wait(Duration.from_seconds(1), name="tail")
+        return "done"
+
+    wrapped = durable_execution(handler, plugins=[plugin_factory(plugin)])
+    with DurableFunctionTestRunner(handler=wrapped) as runner:
+        result = runner.run(input="{}")
+
+    assert result.status.value == "SUCCEEDED"
+    assert ("n", False) in plugin.ends
+
+
+def test_normal_operation_after_explicit_is_new_then_checkpointed() -> None:
+    before_normal: list[bool] = []
+    inside_normal: list[bool] = []
+    body_calls: list[str] = []
+
+    def handler(_event: Any, context: DurableContext) -> str:
+        callback = context._create_callback_with_explicit_id(  # noqa: SLF001
+            "cb-explicit", name="cb"
+        )
+        callback.result()
+        before_normal.append(context.is_replaying())
+
+        def body(_step_context: Any) -> str:
+            body_calls.append("normal")
+            inside_normal.append(context.is_replaying())
+            return "normal-result"
+
+        context.step(body, name="normal")
+        context.wait(Duration.from_seconds(1), name="tail")
+        return "done"
+
+    with DurableFunctionTestRunner(handler=durable_execution(handler)) as runner:
+        arn = runner.run_async(input="{}")
+        callback_id = runner.wait_for_callback(arn, name="cb", timeout=60)
+        runner.send_callback_success(callback_id, b'"ok"')
+        result = runner.wait_for_result(execution_arn=arn, timeout=120)
+
+    assert result.status.value == "SUCCEEDED"
+    assert before_normal == [True, True]
+    assert inside_normal == [False]
+    assert body_calls == ["normal"]
+
+
+def test_explicit_only_context_stays_in_replay_mode(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    invocations = {"count": 0}
+    statuses: list[tuple[int, bool]] = []
+    body_calls: list[str] = []
+    plugin = _ReplayRecorder()
+
+    def handler(_event: Any, context: DurableContext) -> str:
+        invocations["count"] += 1
+        statuses.append((invocations["count"], context.is_replaying()))
+        context.logger.info("explicit-only-before-wait")
+
+        def body(_step_context: Any) -> str:
+            body_calls.append("step")
+            return "saved"
+
+        context._step_with_explicit_id("only-step", body, name="step")  # noqa: SLF001
+        context._wait_with_explicit_id(  # noqa: SLF001
+            "only-wait", Duration.from_seconds(1), name="wait"
+        )
+        statuses.append((invocations["count"], context.is_replaying()))
+        context.logger.info("explicit-only-after-wait")
+        return "done"
+
+    wrapped = durable_execution(handler, plugins=[plugin_factory(plugin)])
+    with caplog.at_level(logging.INFO):
+        with DurableFunctionTestRunner(handler=wrapped) as runner:
+            result = runner.run(input="{}")
+
+    assert result.status.value == "SUCCEEDED"
+    assert invocations["count"] == 2
+    assert statuses == [(1, False), (2, True), (2, True)]
+    assert body_calls == ["step"]
+    assert plugin.invocation_starts == [True, False]
+    assert "wait" in [name for name, _is_replayed in plugin.ends]
+
+    messages = [record.getMessage() for record in caplog.records]
+    assert messages.count("explicit-only-before-wait") == 1
+    assert messages.count("explicit-only-after-wait") == 0
+
+
+def _run_callback_error_case(
+    *,
+    kind: str,
+    complete_before_result: bool,
+    explicit: bool,
+) -> tuple[list[str], str]:
+    observed: list[str] = []
+    runner_box: list[DurableFunctionTestRunner] = []
+    config = WaitForCallbackConfig(
+        timeout=Duration.from_seconds(1 if kind == "timeout" else 0),
+        serdes=PermanentDeserializeSerDes() if kind == "deserialize" else None,
+    )
+
+    def submitter(callback_id: str, _context: Any) -> None:
+        if kind == "submitter":
+            msg = "submitter failed"
+            raise ValueError(msg)
+        if not complete_before_result:
+            return
+        if kind == "external":
+            runner_box[0].send_callback_failure(
+                callback_id, ErrorObject.from_message("external failed")
+            )
+        elif kind == "deserialize":
+            runner_box[0].send_callback_success(callback_id, b'"ok"')
+        elif kind == "timeout":
+            time.sleep(2)
+
+    def handler(_event: Any, context: DurableContext) -> str:
+        try:
+            if explicit:
+                context._wait_for_callback_with_explicit_id(  # noqa: SLF001
+                    "callback-error",
+                    submitter,
+                    name="approval",
+                    config=config,
+                )
+            else:
+                context.wait_for_callback(
+                    submitter,
+                    name="approval",
+                    config=config,
+                )
+        except Exception as exc:  # noqa: BLE001
+            observed.append(type(exc).__name__)
+            context.wait(Duration.from_seconds(1), name="tail")
+            return type(exc).__name__
+        msg = "callback did not fail"
+        raise AssertionError(msg)
+
+    with DurableFunctionTestRunner(
+        handler=durable_execution(handler),
+        skip_time=kind != "timeout",
+        poll_interval=0.01,
+        execution_timeout=20,
+    ) as runner:
+        runner_box.append(runner)
+        arn = runner.run_async(input="{}")
+        if not complete_before_result and kind in {"external", "deserialize"}:
+            callback_id = runner.wait_for_callback(
+                arn, name="approval create callback id", timeout=30
+            )
+            if kind == "external":
+                runner.send_callback_failure(
+                    callback_id, ErrorObject.from_message("external failed")
+                )
+            else:
+                runner.send_callback_success(callback_id, b'"ok"')
+        result = runner.wait_for_result(execution_arn=arn, timeout=60)
+
+    assert result.status.value == "SUCCEEDED"
+    return observed, json.loads(result.result or '""')
+
+
+@pytest.mark.parametrize(
+    ("kind", "expected_type"),
+    [
+        ("external", "CallbackExternalError"),
+        ("timeout", "CallbackTimeoutError"),
+        ("submitter", "CallbackSubmitterError"),
+        ("deserialize", "SerDesError"),
+    ],
+)
+@pytest.mark.parametrize("complete_before_result", [False, True])
+def test_explicit_callback_error_matches_native_on_live_and_replay(
+    kind: str, expected_type: str, complete_before_result: bool
+) -> None:
+    native = _run_callback_error_case(
+        kind=kind,
+        complete_before_result=complete_before_result,
+        explicit=False,
+    )
+    explicit = _run_callback_error_case(
+        kind=kind,
+        complete_before_result=complete_before_result,
+        explicit=True,
+    )
+
+    assert explicit == native
+    assert explicit[1] == expected_type
+    assert len(explicit[0]) >= 2
+    assert set(explicit[0]) == {expected_type}
+
+
+@pytest.mark.parametrize(
+    ("operation_type", "sub_type", "invoke"),
+    [
+        (
+            OperationType.STEP,
+            OperationSubType.STEP,
+            lambda context: context._step_with_explicit_id(  # noqa: SLF001
+                "logical", lambda _step_context: "x", name="current"
+            ),
+        ),
+        (
+            OperationType.WAIT,
+            OperationSubType.WAIT,
+            lambda context: context._wait_with_explicit_id(  # noqa: SLF001
+                "logical", Duration.from_seconds(1), name="current"
+            ),
+        ),
+        (
+            OperationType.CHAINED_INVOKE,
+            OperationSubType.CHAINED_INVOKE,
+            lambda context: context._invoke_with_explicit_id(  # noqa: SLF001
+                "logical", "target", {"value": 1}, name="current"
+            ),
+        ),
+        (
+            OperationType.STEP,
+            OperationSubType.WAIT_FOR_CONDITION,
+            lambda context: context._wait_for_condition_with_explicit_id(  # noqa: SLF001
+                "logical",
+                lambda state, _check_context: state,
+                WaitForConditionConfig(
+                    wait_strategy=lambda _state, _attempt: (
+                        WaitForConditionDecision.stop_polling()
+                    ),
+                    initial_state=0,
+                ),
+                name="current",
+            ),
+        ),
+        (
+            OperationType.CONTEXT,
+            OperationSubType.RUN_IN_CHILD_CONTEXT,
+            lambda context: context._run_in_child_context_with_explicit_id(  # noqa: SLF001
+                "logical", lambda _child_context: "x", name="current"
+            ),
+        ),
+        (
+            OperationType.CONTEXT,
+            OperationSubType.MAP,
+            lambda context: context._map_with_explicit_id(  # noqa: SLF001
+                "logical",
+                [1],
+                lambda _child_context, item, _index, _items: item,
+                name="current",
+            ),
+        ),
+        (
+            OperationType.CONTEXT,
+            OperationSubType.PARALLEL,
+            lambda context: context._parallel_with_explicit_id(  # noqa: SLF001
+                "logical",
+                [lambda _child_context: "x"],
+                name="current",
+            ),
+        ),
+        (
+            OperationType.CALLBACK,
+            OperationSubType.CALLBACK,
+            lambda context: context._create_callback_with_explicit_id(  # noqa: SLF001
+                "logical", name="current"
+            ),
+        ),
+        (
+            OperationType.CONTEXT,
+            OperationSubType.CALLBACK,
+            lambda context: context._wait_for_callback_with_explicit_id(  # noqa: SLF001
+                "logical",
+                lambda _callback_id, _context: None,
+                name="current",
+            ),
+        ),
+    ],
+    ids=[
+        "step",
+        "wait",
+        "invoke",
+        "wait-for-condition",
+        "child-context",
+        "map",
+        "parallel",
+        "create-callback",
+        "wait-for-callback",
+    ],
+)
+def test_explicit_id_name_mismatch_is_checked_for_every_operation(
+    operation_type: OperationType,
+    sub_type: str,
+    invoke: Callable[[DurableContext], Any],
+) -> None:
+    operation = Operation(
+        operation_id=_hashed("logical"),
+        operation_type=operation_type,
+        sub_type=sub_type,
+        name="checkpoint-name",
+        status=OperationStatus.SUCCEEDED,
+    )
+    context = _context_with_operation(operation, ReplayStatus.NEW)
+
+    with pytest.raises(NonDeterministicExecutionError, match="name"):
+        invoke(context)

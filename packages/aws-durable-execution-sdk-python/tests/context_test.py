@@ -3504,4 +3504,134 @@ def test_replay_aware_updated_callback_with_following_op_stays_replaying():
     assert captured == [("end", callback_id, False, OperationStatus.SUCCEEDED)]
 
 
+def test_new_explicit_operation_does_not_change_shared_replay_status() -> None:
+    ctx = DurableContext(
+        state=_replay_state({}),
+        execution_context=ExecutionContext(durable_execution_arn="arn"),
+        replay_status=ReplayStatus.REPLAY,
+    )
+    identifier = OperationIdentifier(
+        operation_id=hashlib.blake2b(b"new-explicit").hexdigest()[:64],
+        sub_type=OperationSubType.STEP,
+        name="step",
+        operation_type=OperationType.STEP,
+    )
+
+    with ctx._replay_aware_explicit(identifier, is_virtual=False):  # noqa: SLF001
+        assert ctx.is_replaying() is False
+
+    assert ctx.is_replaying() is True
+
+
+def test_explicit_replay_status_comes_from_own_checkpoint() -> None:
+    operation_id = hashlib.blake2b(b"checkpointed-explicit").hexdigest()[:64]
+    operation = Operation(
+        operation_id=operation_id,
+        operation_type=OperationType.STEP,
+        status=OperationStatus.SUCCEEDED,
+        sub_type=OperationSubType.STEP,
+        name="step",
+    )
+    ctx = DurableContext(
+        state=_replay_state({operation_id: operation}),
+        execution_context=ExecutionContext(durable_execution_arn="arn"),
+        replay_status=ReplayStatus.NEW,
+    )
+    identifier = OperationIdentifier(
+        operation_id=operation_id,
+        sub_type=OperationSubType.STEP,
+        name="step",
+        operation_type=OperationType.STEP,
+    )
+
+    with ctx._replay_aware_explicit(identifier, is_virtual=False):  # noqa: SLF001
+        assert ctx.is_replaying() is True
+
+    assert ctx.is_replaying() is False
+
+
+@pytest.mark.parametrize("updated", [False, True])
+def test_explicit_replay_hook_uses_own_checkpoint_when_shared_status_is_new(
+    updated: bool,
+) -> None:
+    operation_id = hashlib.blake2b(b"checkpointed-wait").hexdigest()[:64]
+    operation = Operation(
+        operation_id=operation_id,
+        operation_type=OperationType.WAIT,
+        status=OperationStatus.STARTED,
+        sub_type=OperationSubType.WAIT,
+        name="wait",
+    )
+    state = _replay_state({operation_id: operation})
+    if updated:
+        state._updated_operation_ids.add(operation_id)  # noqa: SLF001
+    ctx = DurableContext(
+        state=state,
+        execution_context=ExecutionContext(durable_execution_arn="arn"),
+        replay_status=ReplayStatus.NEW,
+    )
+    identifier = OperationIdentifier(
+        operation_id=operation_id,
+        sub_type=OperationSubType.WAIT,
+        name="wait",
+        operation_type=OperationType.WAIT,
+    )
+
+    with (
+        patch.object(state, "emit_operation_replay_hook") as replay_hook,
+        patch.object(state, "emit_operation_update_hook") as update_hook,
+        ctx._replay_aware_explicit(identifier, is_virtual=False),  # noqa: SLF001
+    ):
+        pass
+
+    if updated:
+        update_hook.assert_called_once_with(operation)
+        replay_hook.assert_not_called()
+    else:
+        replay_hook.assert_called_once_with(operation)
+        update_hook.assert_not_called()
+
+
+def test_temporary_replay_status_restores_enclosing_explicit_status() -> None:
+    ctx = DurableContext(
+        state=_replay_state({}),
+        execution_context=ExecutionContext(durable_execution_arn="arn"),
+        replay_status=ReplayStatus.NEW,
+    )
+
+    with ctx._temporary_replay_status(ReplayStatus.REPLAY):  # noqa: SLF001
+        assert ctx.is_replaying() is True
+        with ctx._temporary_replay_status(ReplayStatus.NEW):  # noqa: SLF001
+            assert ctx.is_replaying() is False
+        assert ctx.is_replaying() is True
+
+    assert ctx.is_replaying() is False
+
+
+def test_explicit_virtual_child_checkpoint_is_rejected_before_replay_hooks() -> None:
+    ctx = DurableContext(
+        state=_replay_state({}),
+        execution_context=ExecutionContext(durable_execution_arn="arn"),
+        replay_status=ReplayStatus.REPLAY,
+    )
+    operation_id = hashlib.blake2b(b"virtual-child").hexdigest()[:64]
+    ctx.state._operations[operation_id] = Operation(  # noqa: SLF001
+        operation_id=operation_id,
+        operation_type=OperationType.CONTEXT,
+        status=OperationStatus.SUCCEEDED,
+        sub_type=OperationSubType.RUN_IN_CHILD_CONTEXT,
+        name="child",
+    )
+
+    with pytest.raises(
+        NonDeterministicExecutionError, match="current child context is virtual"
+    ):
+        ctx._run_in_child_context_with_explicit_id(  # noqa: SLF001
+            "virtual-child",
+            lambda _child_context: None,
+            name="child",
+            config=ChildConfig(is_virtual=True),
+        )
+
+
 # endregion per-context replay status

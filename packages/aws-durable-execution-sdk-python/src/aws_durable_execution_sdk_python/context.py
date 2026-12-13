@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
-from threading import Lock
+from threading import Lock, local
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -361,6 +361,10 @@ class DurableContext(DurableContextProtocol):
         # guards refinement when branches share a context reference.
         self._replay_status: ReplayStatus = replay_status
         self._replay_status_lock: Lock = Lock()
+        # Explicit-ID operations use a thread-local replay status. They must not
+        # change the status that counter operations share. The local value also
+        # keeps concurrent explicit-ID calls on one context independent.
+        self._replay_status_local: local = local()
 
         log_info = LogInfo(
             execution_state=state,
@@ -495,12 +499,31 @@ class DurableContext(DurableContextProtocol):
 
     def is_replaying(self) -> bool:
         """Return True if this context is currently replaying prior operations."""
+        local_status = getattr(self._replay_status_local, "status", None)
+        if local_status is not None:
+            return local_status is ReplayStatus.REPLAY
         with self._replay_status_lock:
             return self._replay_status is ReplayStatus.REPLAY
 
     def _set_replay_status_new(self) -> None:
+        if getattr(self._replay_status_local, "status", None) is not None:
+            self._replay_status_local.status = ReplayStatus.NEW
+            return
         with self._replay_status_lock:
             self._replay_status = ReplayStatus.NEW
+
+    @contextmanager
+    def _temporary_replay_status(self, replay_status: ReplayStatus) -> Iterator[None]:
+        """Apply a replay status to this thread without changing shared state."""
+        previous_status = getattr(self._replay_status_local, "status", None)
+        self._replay_status_local.status = replay_status
+        try:
+            yield
+        finally:
+            if previous_status is None:
+                del self._replay_status_local.status
+            else:
+                self._replay_status_local.status = previous_status
 
     def _peek_next_operation_id(self) -> str:
         """Return the operation id the next operation will take, without consuming it."""
@@ -529,7 +552,6 @@ class DurableContext(DurableContextProtocol):
         operation_identifier: OperationIdentifier | None = None,
         *,
         is_virtual: bool = False,
-        counter_coupled: bool = True,
     ) -> Iterator[None]:
         """Wrap a single operation with replay-boundary detection.
 
@@ -539,12 +561,12 @@ class DurableContext(DurableContextProtocol):
         checkpoint at its id is rejected right after the identity check,
         before replay and update hooks run.
 
-        `counter_coupled` is false for an explicit-id operation. Such an
-        operation does not consume a counter id, so the counter look-ahead
-        below would inspect an unrelated operation. The next counter operation
-        places the replay boundary from its own checkpoint instead.
+        Explicit-id operations do not consume a counter id. They use
+        `_replay_aware_explicit`, which derives replay status from the
+        operation's own checkpoint and leaves the shared counter status
+        unchanged.
 
-        The boundary has these parts:
+        The counter boundary has these parts:
 
         - Existence flip (before the op): if we are replaying and the next
           operation has no checkpoint at all, it is brand-new code, so flip to
@@ -622,12 +644,74 @@ class DurableContext(DurableContextProtocol):
         finally:
             if flip_after:
                 self._set_replay_status_new()
-            elif (
-                counter_coupled
-                and self.is_replaying()
-                and not self._next_operation_exists()
-            ):
+            elif self.is_replaying() and not self._next_operation_exists():
                 self._set_replay_status_new()
+
+    @contextmanager
+    def _replay_aware_explicit(
+        self,
+        operation_identifier: OperationIdentifier,
+        *,
+        is_virtual: bool,
+    ) -> Iterator[None]:
+        """Wrap an explicit-ID operation with replay status from its checkpoint.
+
+        Explicit IDs do not consume a counter ID. The shared replay status
+        therefore belongs to counter operations. It must not decide this
+        operation's hooks or logging, and this operation must not change it.
+        Concurrent explicit-ID calls also need independent statuses. So the
+        status derived from this operation's checkpoint is stored in
+        thread-local state and discarded after the call.
+        """
+        checkpoint = self.state.get_checkpoint_result(
+            operation_identifier.operation_id, claim_end_hook=False
+        )
+        operation = checkpoint.operation
+        is_nonterminal: bool = operation is not None and not checkpoint.is_terminal()
+        is_step_reexecution: bool = (
+            operation is not None
+            and is_nonterminal
+            and operation.operation_type is OperationType.STEP
+        )
+        is_resume_point: bool = (
+            operation is not None
+            and is_nonterminal
+            and operation.operation_type is not OperationType.STEP
+        )
+        # A checkpoint proves that this operation ran in an earlier invocation.
+        # A non-terminal step is the exception: its body is about to run again,
+        # so its logs and hooks must count as new work.
+        replay_status = (
+            ReplayStatus.NEW
+            if operation is None or is_step_reexecution
+            else ReplayStatus.REPLAY
+        )
+
+        with self._temporary_replay_status(replay_status):
+            if operation is not None:
+                operation_identifier.validate_checkpoint(operation)
+                if is_virtual:
+                    ChildOperationExecutor.validate_virtual_checkpoint(
+                        operation_identifier, operation
+                    )
+
+                # The checkpoint belongs to this operation, even when a counter
+                # operation moved the shared status past the replay boundary.
+                if self.state.is_operation_updated_since_last_invocation(
+                    operation.operation_id
+                ):
+                    self.state.emit_operation_update_hook(operation)
+                else:
+                    self.state.emit_operation_replay_hook(operation)
+
+            try:
+                yield
+            finally:
+                # A non-step resume point keeps replay status while it runs.
+                # The temporary status ends with the operation, so this flip
+                # only completes the operation's own replay semantics.
+                if is_resume_point:
+                    self._set_replay_status_new()
 
     @contextmanager
     def _operation_replay_aware(
@@ -677,9 +761,7 @@ class DurableContext(DurableContextProtocol):
             name=name,
             operation_type=operation_type,
         )
-        with self._replay_aware(
-            operation_identifier, is_virtual=is_virtual, counter_coupled=False
-        ):
+        with self._replay_aware_explicit(operation_identifier, is_virtual=is_virtual):
             yield operation_identifier
 
     @contextmanager
