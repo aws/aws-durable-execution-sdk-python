@@ -30,6 +30,15 @@ class OperationIdNamespace:
         step_id: str = f"{self.prefix}-{step}" if self.prefix else str(step)
         return hashlib.blake2b(step_id.encode()).hexdigest()[:64]
 
+    def _create_id_for_explicit_id(self, explicit_id: str) -> str:
+        """Hash a caller-supplied logical id with the same hash as counter ids.
+
+        A counter id is ``hash(f"{prefix}-{step}")``. An explicit id is already
+        fully qualified by the caller, so it has no context prefix. The hash
+        function and truncation are the same.
+        """
+        return hashlib.blake2b(explicit_id.encode()).hexdigest()[:64]
+
 
 @dataclass(frozen=True)
 class OperationIdentifier:
