@@ -2231,6 +2231,7 @@ def test_operation_id_determinism_across_shuffles():
         execution_state,
         operation_identifier,
         config: ChildConfig,
+        replay_status=None,
     ):
         """Patched child handler that captures operation_id -> result mapping."""
         assert config.is_virtual

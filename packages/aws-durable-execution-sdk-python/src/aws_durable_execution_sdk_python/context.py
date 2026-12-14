@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
-from threading import Lock, local
+from threading import Lock
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -118,6 +118,19 @@ class ExecutionContext:
     """
 
     durable_execution_arn: str
+
+
+@dataclass(frozen=True)
+class _OperationReplayState:
+    """The replay state of one operation call.
+
+    An explicit-ID operation derives this state from its own checkpoint. The
+    operation body receives this value as an argument. It never reads or writes
+    the context's counter replay status.
+    """
+
+    operation_identifier: OperationIdentifier
+    replay_status: ReplayStatus
 
 
 def durable_step(
@@ -361,10 +374,6 @@ class DurableContext(DurableContextProtocol):
         # guards refinement when branches share a context reference.
         self._replay_status: ReplayStatus = replay_status
         self._replay_status_lock: Lock = Lock()
-        # Explicit-ID operations use a thread-local replay status. They must not
-        # change the status that counter operations share. The local value also
-        # keeps concurrent explicit-ID calls on one context independent.
-        self._replay_status_local: local = local()
 
         log_info = LogInfo(
             execution_state=state,
@@ -413,7 +422,11 @@ class DurableContext(DurableContextProtocol):
         )
 
     def create_child_context(
-        self, operation_id: str, *, is_virtual: bool = False
+        self,
+        operation_id: str,
+        *,
+        is_virtual: bool = False,
+        replay_status: ReplayStatus | None = None,
     ) -> DurableContext:
         """Create a child context for the given operation.
 
@@ -425,6 +438,9 @@ class DurableContext(DurableContextProtocol):
                 level up the hierarchy). When `False` (default), produce a
                 regular child whose inner operations report to
                 `operation_id`.
+            replay_status: The replay status for the child. An explicit-ID
+                operation passes its own checkpoint-derived status. A normal
+                operation inherits this context's current status.
 
         Returns:
             A new `DurableContext` child for the current context.
@@ -445,10 +461,13 @@ class DurableContext(DurableContextProtocol):
             lambda_context=self.lambda_context,
             parent_id=child_parent_id,
             step_id_prefix=operation_id,
-            # Inherit the creator's current replay status; the child refines
-            # itself to NEW via look-ahead against its own step ids.
+            # A normal child inherits the creator's current replay status. An
+            # explicit-ID operation passes the status derived from its own
+            # checkpoint instead.
             replay_status=(
-                ReplayStatus.REPLAY if self.is_replaying() else ReplayStatus.NEW
+                replay_status
+                if replay_status is not None
+                else (ReplayStatus.REPLAY if self.is_replaying() else ReplayStatus.NEW)
             ),
             logger=self.logger.with_log_info(
                 LogInfo(
@@ -499,31 +518,12 @@ class DurableContext(DurableContextProtocol):
 
     def is_replaying(self) -> bool:
         """Return True if this context is currently replaying prior operations."""
-        local_status = getattr(self._replay_status_local, "status", None)
-        if local_status is not None:
-            return local_status is ReplayStatus.REPLAY
         with self._replay_status_lock:
             return self._replay_status is ReplayStatus.REPLAY
 
     def _set_replay_status_new(self) -> None:
-        if getattr(self._replay_status_local, "status", None) is not None:
-            self._replay_status_local.status = ReplayStatus.NEW
-            return
         with self._replay_status_lock:
             self._replay_status = ReplayStatus.NEW
-
-    @contextmanager
-    def _temporary_replay_status(self, replay_status: ReplayStatus) -> Iterator[None]:
-        """Apply a replay status to this thread without changing shared state."""
-        previous_status = getattr(self._replay_status_local, "status", None)
-        self._replay_status_local.status = replay_status
-        try:
-            yield
-        finally:
-            if previous_status is None:
-                del self._replay_status_local.status
-            else:
-                self._replay_status_local.status = previous_status
 
     def _peek_next_operation_id(self) -> str:
         """Return the operation id the next operation will take, without consuming it."""
@@ -552,8 +552,8 @@ class DurableContext(DurableContextProtocol):
         operation_identifier: OperationIdentifier | None = None,
         *,
         is_virtual: bool = False,
-    ) -> Iterator[None]:
-        """Wrap a single operation with replay-boundary detection.
+    ) -> Iterator[ReplayStatus]:
+        """Wrap a single counter-backed operation with replay-boundary detection.
 
         The operation kind is inferred from its own checkpoint (when one
         exists). The one per-call-site input is `is_virtual`: a virtual child
@@ -561,10 +561,9 @@ class DurableContext(DurableContextProtocol):
         checkpoint at its id is rejected right after the identity check,
         before replay and update hooks run.
 
-        Explicit-id operations do not consume a counter id. They use
-        `_replay_aware_explicit`, which derives replay status from the
-        operation's own checkpoint and leaves the shared counter status
-        unchanged.
+        The yielded replay status is a snapshot for the operation body. The
+        counter status is shared by the context and must not be passed to an
+        explicit-ID operation.
 
         The counter boundary has these parts:
 
@@ -640,78 +639,64 @@ class DurableContext(DurableContextProtocol):
         if was_replaying and (not next_exists or (next_is_step and not next_terminal)):
             self._set_replay_status_new()
         try:
-            yield
+            yield (ReplayStatus.REPLAY if self.is_replaying() else ReplayStatus.NEW)
         finally:
             if flip_after:
                 self._set_replay_status_new()
             elif self.is_replaying() and not self._next_operation_exists():
                 self._set_replay_status_new()
 
+    @staticmethod
+    def _explicit_replay_status(checkpoint: CheckpointedResult) -> ReplayStatus:
+        """Derive an explicit operation's replay status from its checkpoint.
+
+        A checkpoint proves that the operation ran in an earlier invocation.
+        A non-terminal step is the exception: its body is about to run again,
+        so its logs must count as new work.
+        """
+        operation = checkpoint.operation
+        if operation is None:
+            return ReplayStatus.NEW
+        is_step_reexecution = (
+            not checkpoint.is_terminal()
+            and operation.operation_type is OperationType.STEP
+        )
+        return ReplayStatus.NEW if is_step_reexecution else ReplayStatus.REPLAY
+
     @contextmanager
     def _replay_aware_explicit(
         self,
         operation_identifier: OperationIdentifier,
+        replay_status: ReplayStatus,
         *,
         is_virtual: bool,
-    ) -> Iterator[None]:
-        """Wrap an explicit-ID operation with replay status from its checkpoint.
+    ) -> Iterator[ReplayStatus]:
+        """Validate an explicit-ID operation and yield its replay status.
 
-        Explicit IDs do not consume a counter ID. The shared replay status
-        therefore belongs to counter operations. It must not decide this
-        operation's hooks or logging, and this operation must not change it.
-        Concurrent explicit-ID calls also need independent statuses. So the
-        status derived from this operation's checkpoint is stored in
-        thread-local state and discarded after the call.
+        The caller derives `replay_status` from this operation's checkpoint.
+        The shared counter replay status is neither read nor changed.
         """
         checkpoint = self.state.get_checkpoint_result(
             operation_identifier.operation_id, claim_end_hook=False
         )
         operation = checkpoint.operation
-        is_nonterminal: bool = operation is not None and not checkpoint.is_terminal()
-        is_step_reexecution: bool = (
-            operation is not None
-            and is_nonterminal
-            and operation.operation_type is OperationType.STEP
-        )
-        is_resume_point: bool = (
-            operation is not None
-            and is_nonterminal
-            and operation.operation_type is not OperationType.STEP
-        )
-        # A checkpoint proves that this operation ran in an earlier invocation.
-        # A non-terminal step is the exception: its body is about to run again,
-        # so its logs and hooks must count as new work.
-        replay_status = (
-            ReplayStatus.NEW
-            if operation is None or is_step_reexecution
-            else ReplayStatus.REPLAY
-        )
+        if operation is not None:
+            operation_identifier.validate_checkpoint(operation)
+            if is_virtual:
+                ChildOperationExecutor.validate_virtual_checkpoint(
+                    operation_identifier, operation
+                )
 
-        with self._temporary_replay_status(replay_status):
-            if operation is not None:
-                operation_identifier.validate_checkpoint(operation)
-                if is_virtual:
-                    ChildOperationExecutor.validate_virtual_checkpoint(
-                        operation_identifier, operation
-                    )
+            # The checkpoint belongs to this operation, even when a counter
+            # operation moved the shared status past the replay boundary.
+            if self.state.is_operation_updated_since_last_invocation(
+                operation.operation_id
+            ):
+                self.state.emit_operation_update_hook(operation)
+            else:
+                self.state.emit_operation_replay_hook(operation)
 
-                # The checkpoint belongs to this operation, even when a counter
-                # operation moved the shared status past the replay boundary.
-                if self.state.is_operation_updated_since_last_invocation(
-                    operation.operation_id
-                ):
-                    self.state.emit_operation_update_hook(operation)
-                else:
-                    self.state.emit_operation_replay_hook(operation)
-
-            try:
-                yield
-            finally:
-                # A non-step resume point keeps replay status while it runs.
-                # The temporary status ends with the operation, so this flip
-                # only completes the operation's own replay semantics.
-                if is_resume_point:
-                    self._set_replay_status_new()
+        yield replay_status
 
     @contextmanager
     def _operation_replay_aware(
@@ -721,8 +706,8 @@ class DurableContext(DurableContextProtocol):
         *,
         operation_type: OperationType,
         is_virtual: bool = False,
-    ) -> Iterator[OperationIdentifier]:
-        """Allocate an operation and validate its replay identity before hooks."""
+    ) -> Iterator[_OperationReplayState]:
+        """Allocate a counter-backed operation and yield its replay state."""
         operation_identifier = OperationIdentifier(
             operation_id=self._create_step_id(),
             sub_type=sub_type,
@@ -730,8 +715,10 @@ class DurableContext(DurableContextProtocol):
             name=name,
             operation_type=operation_type,
         )
-        with self._replay_aware(operation_identifier, is_virtual=is_virtual):
-            yield operation_identifier
+        with self._replay_aware(
+            operation_identifier, is_virtual=is_virtual
+        ) as replay_status:
+            yield _OperationReplayState(operation_identifier, replay_status)
 
     @contextmanager
     def _operation_replay_aware_for_explicit_id(
@@ -742,7 +729,7 @@ class DurableContext(DurableContextProtocol):
         *,
         operation_type: OperationType,
         is_virtual: bool = False,
-    ) -> Iterator[OperationIdentifier]:
+    ) -> Iterator[_OperationReplayState]:
         """Allocate an operation under a caller-supplied logical id.
 
         The id is hashed with the context's normal entity-ID hash. The context
@@ -751,6 +738,8 @@ class DurableContext(DurableContextProtocol):
         Explicit ids do not follow the counter order. The counter look-ahead
         that places the replay boundary is therefore disabled for this call.
         The next counter operation places the boundary from its own checkpoint.
+        The operation's replay status comes from its own checkpoint and is
+        passed to the operation body. It never uses the shared counter status.
         """
         operation_identifier = OperationIdentifier(
             operation_id=self._operation_id_namespace._create_id_for_explicit_id(
@@ -761,8 +750,14 @@ class DurableContext(DurableContextProtocol):
             name=name,
             operation_type=operation_type,
         )
-        with self._replay_aware_explicit(operation_identifier, is_virtual=is_virtual):
-            yield operation_identifier
+        checkpoint = self.state.get_checkpoint_result(
+            operation_identifier.operation_id, claim_end_hook=False
+        )
+        replay_status = self._explicit_replay_status(checkpoint)
+        with self._replay_aware_explicit(
+            operation_identifier, replay_status, is_virtual=is_virtual
+        ) as operation_replay_status:
+            yield _OperationReplayState(operation_identifier, operation_replay_status)
 
     @contextmanager
     def _operation_replay_aware_for(
@@ -773,7 +768,7 @@ class DurableContext(DurableContextProtocol):
         *,
         operation_type: OperationType,
         is_virtual: bool = False,
-    ) -> Iterator[OperationIdentifier]:
+    ) -> Iterator[_OperationReplayState]:
         """Allocate a counter-backed or explicit-id operation."""
         if operation_id is not None:
             with self._operation_replay_aware_for_explicit_id(
@@ -782,8 +777,8 @@ class DurableContext(DurableContextProtocol):
                 name,
                 operation_type=operation_type,
                 is_virtual=is_virtual,
-            ) as operation_identifier:
-                yield operation_identifier
+            ) as replay_state:
+                yield replay_state
             return
 
         with self._operation_replay_aware(
@@ -791,8 +786,8 @@ class DurableContext(DurableContextProtocol):
             name,
             operation_type=operation_type,
             is_virtual=is_virtual,
-        ) as operation_identifier:
-            yield operation_identifier
+        ) as replay_state:
+            yield replay_state
 
     # endregion replay status
 
@@ -845,7 +840,8 @@ class DurableContext(DurableContextProtocol):
             sub_type,
             name,
             operation_type=OperationType.CALLBACK,
-        ) as operation_identifier:
+        ) as replay_state:
+            operation_identifier = replay_state.operation_identifier
             executor: CallbackOperationExecutor = CallbackOperationExecutor(
                 state=self.state,
                 operation_identifier=operation_identifier,
@@ -909,7 +905,8 @@ class DurableContext(DurableContextProtocol):
             OperationSubType.CHAINED_INVOKE.value,
             name,
             operation_type=OperationType.CHAINED_INVOKE,
-        ) as operation_identifier:
+        ) as replay_state:
+            operation_identifier = replay_state.operation_identifier
             executor: InvokeOperationExecutor[R] = InvokeOperationExecutor(
                 function_name=function_name,
                 payload=payload,
@@ -965,9 +962,13 @@ class DurableContext(DurableContextProtocol):
             OperationSubType.MAP.value,
             map_name,
             operation_type=OperationType.CONTEXT,
-        ) as operation_identifier:
+        ) as replay_state:
+            operation_identifier = replay_state.operation_identifier
             operation_id = operation_identifier.operation_id
-            map_context = self.create_child_context(operation_id=operation_id)
+            map_context = self.create_child_context(
+                operation_id=operation_id,
+                replay_status=replay_state.replay_status,
+            )
 
             def map_in_child_context() -> BatchResult[R]:
                 # map_context is a child_context of the context upon which `.map`
@@ -998,6 +999,7 @@ class DurableContext(DurableContextProtocol):
                         config.summary_generator if config else None,
                     ),
                 ),
+                replay_status=replay_state.replay_status,
             )
 
     def parallel(
@@ -1046,9 +1048,13 @@ class DurableContext(DurableContextProtocol):
             OperationSubType.PARALLEL.value,
             name,
             operation_type=OperationType.CONTEXT,
-        ) as operation_identifier:
+        ) as replay_state:
+            operation_identifier = replay_state.operation_identifier
             operation_id = operation_identifier.operation_id
-            parallel_context = self.create_child_context(operation_id=operation_id)
+            parallel_context = self.create_child_context(
+                operation_id=operation_id,
+                replay_status=replay_state.replay_status,
+            )
 
             def parallel_in_child_context() -> BatchResult[T]:
                 # parallel_context is a child_context of the context upon which `.map`
@@ -1078,6 +1084,7 @@ class DurableContext(DurableContextProtocol):
                         config.summary_generator if config else None,
                     ),
                 ),
+                replay_status=replay_state.replay_status,
             )
 
     def run_in_child_context(
@@ -1156,13 +1163,16 @@ class DurableContext(DurableContextProtocol):
             step_name,
             operation_type=OperationType.CONTEXT,
             is_virtual=is_virtual,
-        ) as operation_identifier:
+        ) as replay_state:
+            operation_identifier = replay_state.operation_identifier
             operation_id = operation_identifier.operation_id
 
             def callable_with_child_context():
                 return func(
                     self.create_child_context(
-                        operation_id=operation_id, is_virtual=is_virtual
+                        operation_id=operation_id,
+                        is_virtual=is_virtual,
+                        replay_status=replay_state.replay_status,
                     )
                 )
 
@@ -1171,6 +1181,7 @@ class DurableContext(DurableContextProtocol):
                 state=self.state,
                 operation_identifier=operation_identifier,
                 config=config,
+                replay_status=replay_state.replay_status,
             )
 
     def step(
@@ -1232,13 +1243,15 @@ class DurableContext(DurableContextProtocol):
             sub_type,
             step_name,
             operation_type=OperationType.STEP,
-        ) as operation_identifier:
+        ) as replay_state:
+            operation_identifier = replay_state.operation_identifier
             executor: StepOperationExecutor[T] = StepOperationExecutor(
                 func=func,
                 config=config,
                 state=self.state,
                 operation_identifier=operation_identifier,
                 context_logger=self.logger,
+                replay_status=replay_state.replay_status,
             )
             return executor.process()
 
@@ -1279,12 +1292,12 @@ class DurableContext(DurableContextProtocol):
             OperationSubType.WAIT.value,
             name,
             operation_type=OperationType.WAIT,
-        ) as operation_identifier:
+        ) as replay_state:
             wait_seconds = duration.seconds
             executor: WaitOperationExecutor = WaitOperationExecutor(
                 seconds=wait_seconds,
                 state=self.state,
-                operation_identifier=operation_identifier,
+                operation_identifier=replay_state.operation_identifier,
             )
             executor.process()
 
@@ -1413,7 +1426,8 @@ class DurableContext(DurableContextProtocol):
             OperationSubType.WAIT_FOR_CONDITION.value,
             name,
             operation_type=OperationType.STEP,
-        ) as operation_identifier:
+        ) as replay_state:
+            operation_identifier = replay_state.operation_identifier
             executor: WaitForConditionOperationExecutor[T] = (
                 WaitForConditionOperationExecutor(
                     check=check,
@@ -1421,6 +1435,7 @@ class DurableContext(DurableContextProtocol):
                     state=self.state,
                     operation_identifier=operation_identifier,
                     context_logger=self.logger,
+                    replay_status=replay_state.replay_status,
                 )
             )
             return executor.process()

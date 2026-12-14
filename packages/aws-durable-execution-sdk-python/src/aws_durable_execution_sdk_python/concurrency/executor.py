@@ -51,6 +51,7 @@ from aws_durable_execution_sdk_python.lambda_service import (
     OperationType,
 )
 from aws_durable_execution_sdk_python.operation.child import child_handler
+from aws_durable_execution_sdk_python.state import ReplayStatus
 
 
 if TYPE_CHECKING:
@@ -750,6 +751,11 @@ class ConcurrentExecutor(Generic[CallableType, ResultType]):
             config=ChildConfig(
                 serdes=self.item_serdes or self.serdes,
                 is_virtual=is_virtual,
+            ),
+            replay_status=(
+                ReplayStatus.REPLAY
+                if child_context.is_replaying()
+                else ReplayStatus.NEW
             ),
         )
         return result

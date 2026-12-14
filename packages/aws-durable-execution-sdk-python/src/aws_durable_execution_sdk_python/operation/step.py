@@ -32,6 +32,7 @@ from aws_durable_execution_sdk_python.operation.base import (
 )
 from aws_durable_execution_sdk_python.retries import RetryDecision, RetryPresets
 from aws_durable_execution_sdk_python.serdes import deserialize, serialize
+from aws_durable_execution_sdk_python.state import ReplayStatus
 from aws_durable_execution_sdk_python.suspend import (
     suspend_with_optional_resume_delay,
     suspend_with_optional_resume_timestamp,
@@ -66,6 +67,7 @@ class StepOperationExecutor(OperationExecutor[T]):
         state: ExecutionState,
         operation_identifier: OperationIdentifier,
         context_logger: Logger,
+        replay_status: ReplayStatus | None = None,
     ):
         """Initialize the step operation executor.
 
@@ -75,12 +77,21 @@ class StepOperationExecutor(OperationExecutor[T]):
             state: The execution state
             operation_identifier: The operation identifier
             context_logger: The logger for the step context
+            replay_status: The replay status of this operation, derived from
+                its own checkpoint. The logger uses it to suppress replay logs.
         """
         self.func = func
         self.config = config
         self.state = state
         self.operation_identifier = operation_identifier
-        self.context_logger = context_logger
+        self.replay_status = replay_status
+        self.context_logger = (
+            context_logger.with_is_replaying(
+                lambda: replay_status is ReplayStatus.REPLAY
+            )
+            if replay_status is not None
+            else context_logger
+        )
         self._checkpoint_created = False  # Track if we created the checkpoint
 
     def check_result_status(self) -> CheckResult[T]:
