@@ -84,7 +84,6 @@ class StepOperationExecutor(OperationExecutor[T]):
         self.config = config
         self.state = state
         self.operation_identifier = operation_identifier
-        self.replay_status = replay_status
         self.context_logger = (
             context_logger.with_is_replaying(
                 lambda: replay_status is ReplayStatus.REPLAY

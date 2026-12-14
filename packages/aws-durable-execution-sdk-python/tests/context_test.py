@@ -3594,7 +3594,12 @@ def test_explicit_replay_hook_uses_own_checkpoint_when_shared_status_is_new(
 
 
 def test_explicit_and_normal_replay_status_are_independent_across_threads() -> None:
-    """Concurrent explicit and normal calls keep their own replay status."""
+    """Concurrent explicit and normal calls keep their own replay status.
+
+    The explicit call enters first and stays open. The normal call reads its
+    status while the explicit context is still open, so a shared-field
+    implementation would leak the explicit NEW value into the normal call.
+    """
     normal_id = hashlib.blake2b(b"1").hexdigest()[:64]
     normal_operation = Operation(
         operation_id=normal_id,
@@ -3608,18 +3613,22 @@ def test_explicit_and_normal_replay_status_are_independent_across_threads() -> N
         execution_context=ExecutionContext(durable_execution_arn="arn"),
         replay_status=ReplayStatus.REPLAY,
     )
-    barrier = threading.Barrier(2)
+    explicit_entered = threading.Event()
+    normal_observed = threading.Event()
     observed: dict[str, ReplayStatus] = {}
 
     def run_normal() -> None:
+        if not explicit_entered.wait(timeout=5):
+            msg = "explicit operation did not start"
+            raise TimeoutError(msg)
         with ctx._operation_replay_aware_for(  # noqa: SLF001
             None,
             OperationSubType.RUN_IN_CHILD_CONTEXT,
             "normal",
             operation_type=OperationType.CONTEXT,
         ) as replay_state:
-            barrier.wait(timeout=5)
             observed["normal"] = replay_state.replay_status
+        normal_observed.set()
 
     def run_explicit() -> None:
         with ctx._operation_replay_aware_for_explicit_id(  # noqa: SLF001
@@ -3628,8 +3637,11 @@ def test_explicit_and_normal_replay_status_are_independent_across_threads() -> N
             "explicit",
             operation_type=OperationType.CONTEXT,
         ) as replay_state:
-            barrier.wait(timeout=5)
             observed["explicit"] = replay_state.replay_status
+            explicit_entered.set()
+            if not normal_observed.wait(timeout=5):
+                msg = "normal operation did not finish"
+                raise TimeoutError(msg)
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         normal = pool.submit(run_normal)

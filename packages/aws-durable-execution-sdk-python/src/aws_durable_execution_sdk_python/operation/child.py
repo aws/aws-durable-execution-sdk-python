@@ -57,7 +57,6 @@ class ChildOperationExecutor(OperationExecutor[T]):
         state: ExecutionState,
         operation_identifier: OperationIdentifier,
         config: ChildConfig,
-        replay_status: ReplayStatus | None = None,
     ):
         """Initialize the child operation executor.
 
@@ -66,21 +65,30 @@ class ChildOperationExecutor(OperationExecutor[T]):
             state: The execution state
             operation_identifier: The operation identifier
             config: The child configuration
-            replay_status: The replay status of this operation, derived from
-                its own checkpoint. Explicit-ID operations pass this value.
-                If omitted, derive replay state from the checkpoint for
-                backward compatibility with direct executor tests.
         """
         self.func = func
         self.state = state
         self.operation_identifier = operation_identifier
         self.config = config
         self.is_virtual: bool = config.is_virtual
-        self.replay_status = replay_status
 
-    def _is_replayed(self, checkpointed_result: CheckpointedResult) -> bool:
-        if self.replay_status is not None:
-            return self.replay_status is ReplayStatus.REPLAY
+    def process_with_replay_status(self, replay_status: ReplayStatus | None) -> T:
+        """Process the child with the replay status of this operation.
+
+        The status is passed into the execution path as an argument. It is not
+        stored on the executor, so concurrent operations cannot share it.
+        """
+        return self._process(
+            lambda checkpointed_result: self.execute(checkpointed_result, replay_status)
+        )
+
+    @staticmethod
+    def _is_replayed(
+        checkpointed_result: CheckpointedResult,
+        replay_status: ReplayStatus | None,
+    ) -> bool:
+        if replay_status is not None:
+            return replay_status is ReplayStatus.REPLAY
         return checkpointed_result.is_existent()
 
     @staticmethod
@@ -187,11 +195,17 @@ class ChildOperationExecutor(OperationExecutor[T]):
             durable_execution_arn=self.state.durable_execution_arn,
         )
 
-    def execute(self, checkpointed_result: CheckpointedResult) -> T:
+    def execute(
+        self,
+        checkpointed_result: CheckpointedResult,
+        replay_status: ReplayStatus | None = None,
+    ) -> T:
         """Execute child context function with error handling and large payload support.
 
         Args:
             checkpointed_result: The checkpoint data containing operation state
+            replay_status: The replay status of this operation, derived from
+                its own checkpoint. Only explicit-ID operations pass it.
 
         Returns:
             The result of executing the child context function
@@ -241,7 +255,7 @@ class ChildOperationExecutor(OperationExecutor[T]):
                 self.state.emit_child_context_end_hook(
                     self.operation_identifier,
                     OperationStatus.SUCCEEDED,
-                    is_replayed=self._is_replayed(checkpointed_result),
+                    is_replayed=self._is_replayed(checkpointed_result, replay_status),
                 )
                 # Virtual contexts never checkpoint and re-execute on replay.
                 return return_value
@@ -337,7 +351,7 @@ class ChildOperationExecutor(OperationExecutor[T]):
                     self.operation_identifier,
                     OperationStatus.FAILED,
                     error=error_object,
-                    is_replayed=self._is_replayed(checkpointed_result),
+                    is_replayed=self._is_replayed(checkpointed_result, replay_status),
                 )
 
             # Reconstruct from the checkpointed error (same path as replay) so
@@ -377,6 +391,7 @@ def child_handler(
         state,
         operation_identifier,
         config or ChildConfig(),
-        replay_status=replay_status,
     )
+    if replay_status is not None:
+        return executor.process_with_replay_status(replay_status)
     return executor.process()

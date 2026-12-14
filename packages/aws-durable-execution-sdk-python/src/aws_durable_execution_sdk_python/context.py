@@ -967,7 +967,9 @@ class DurableContext(DurableContextProtocol):
             operation_id = operation_identifier.operation_id
             map_context = self.create_child_context(
                 operation_id=operation_id,
-                replay_status=replay_state.replay_status,
+                replay_status=(
+                    replay_state.replay_status if explicit_id is not None else None
+                ),
             )
 
             def map_in_child_context() -> BatchResult[R]:
@@ -999,7 +1001,9 @@ class DurableContext(DurableContextProtocol):
                         config.summary_generator if config else None,
                     ),
                 ),
-                replay_status=replay_state.replay_status,
+                replay_status=(
+                    replay_state.replay_status if explicit_id is not None else None
+                ),
             )
 
     def parallel(
@@ -1053,7 +1057,9 @@ class DurableContext(DurableContextProtocol):
             operation_id = operation_identifier.operation_id
             parallel_context = self.create_child_context(
                 operation_id=operation_id,
-                replay_status=replay_state.replay_status,
+                replay_status=(
+                    replay_state.replay_status if explicit_id is not None else None
+                ),
             )
 
             def parallel_in_child_context() -> BatchResult[T]:
@@ -1084,7 +1090,9 @@ class DurableContext(DurableContextProtocol):
                         config.summary_generator if config else None,
                     ),
                 ),
-                replay_status=replay_state.replay_status,
+                replay_status=(
+                    replay_state.replay_status if explicit_id is not None else None
+                ),
             )
 
     def run_in_child_context(
@@ -1172,7 +1180,11 @@ class DurableContext(DurableContextProtocol):
                     self.create_child_context(
                         operation_id=operation_id,
                         is_virtual=is_virtual,
-                        replay_status=replay_state.replay_status,
+                        replay_status=(
+                            replay_state.replay_status
+                            if explicit_id is not None
+                            else None
+                        ),
                     )
                 )
 
@@ -1181,7 +1193,9 @@ class DurableContext(DurableContextProtocol):
                 state=self.state,
                 operation_identifier=operation_identifier,
                 config=config,
-                replay_status=replay_state.replay_status,
+                replay_status=(
+                    replay_state.replay_status if explicit_id is not None else None
+                ),
             )
 
     def step(

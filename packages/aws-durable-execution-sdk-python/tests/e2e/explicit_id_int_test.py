@@ -16,6 +16,9 @@ import pytest
 
 from aws_durable_execution_sdk_python.config import (
     Duration,
+    MapConfig,
+    NestingType,
+    ParallelConfig,
     StepConfig,
     WaitForCallbackConfig,
 )
@@ -987,3 +990,132 @@ def test_explicit_id_name_mismatch_is_checked_for_every_operation(
 
     with pytest.raises(NonDeterministicExecutionError, match="name"):
         invoke(context)
+
+
+class _InvocationReplayRecorder(DurableInstrumentationPlugin):
+    """Record plugin replay flags per runner invocation."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.invocations = 0
+        self.starts: dict[int, list[tuple[str | None, bool]]] = {}
+        self.ends: dict[int, list[tuple[str | None, bool]]] = {}
+
+    def on_invocation_start(self, info: InvocationStartInfo) -> None:
+        with self._lock:
+            self.invocations += 1
+
+    def on_operation_start(self, info: OperationStartInfo) -> None:
+        with self._lock:
+            self.starts.setdefault(self.invocations, []).append(
+                (info.name, info.is_replayed)
+            )
+
+    def on_operation_end(self, info: OperationEndInfo) -> None:
+        with self._lock:
+            self.ends.setdefault(self.invocations, []).append(
+                (info.name, info.is_replayed)
+            )
+
+
+@pytest.mark.parametrize("kind", ["map", "parallel"])
+@pytest.mark.parametrize("nesting_type", [NestingType.FLAT, NestingType.NESTED])
+def test_native_batch_replay_flags_match_main(
+    kind: str, nesting_type: NestingType
+) -> None:
+    """Native map/parallel hook flags match main in every replay phase.
+
+    The scenario runs three invocations: new work, a resume while branches are
+    in flight, and a completed replay. Branch containers are virtual in FLAT
+    mode, so their replay flags must come from checkpoint existence, not from
+    the container's replay status.
+    """
+    plugin = _InvocationReplayRecorder()
+
+    def branch(child_context: DurableContext, index: int) -> int:
+        child_context.step(lambda _step_context: index, name=f"item-step-{index}")
+        child_context.wait(Duration.from_seconds(1), name=f"item-wait-{index}")
+        return index
+
+    def handler(_event: Any, context: DurableContext) -> list[int]:
+        batch: Any
+        if kind == "map":
+            batch = context.map(
+                [0, 1],
+                lambda child, item, index, _items: branch(child, index),
+                name="batch",
+                config=MapConfig(nesting_type=nesting_type, max_concurrency=2),
+            )
+        else:
+            batch = context.parallel(
+                [
+                    lambda child: branch(child, 0),
+                    lambda child: branch(child, 1),
+                ],
+                name="batch",
+                config=ParallelConfig(nesting_type=nesting_type, max_concurrency=2),
+            )
+        context.wait(Duration.from_seconds(1), name="tail")
+        return batch.get_results()
+
+    wrapped = durable_execution(handler, plugins=[plugin_factory(plugin)])
+    with DurableFunctionTestRunner(handler=wrapped) as runner:
+        result = runner.run(input="{}")
+
+    assert result.status.value == "SUCCEEDED"
+    assert json.loads(result.result or "") == [0, 1]
+
+    container_prefix = "map-item" if kind == "map" else "parallel-branch"
+    containers = [f"{container_prefix}-{index}" for index in (0, 1)]
+
+    all_ends = [hook for hooks in plugin.ends.values() for hook in hooks]
+
+    def named(
+        hooks: list[tuple[str | None, bool]], names: set[str]
+    ) -> list[tuple[str | None, bool]]:
+        return sorted(hook for hook in hooks if hook[0] in names)
+
+    container_names = set(containers)
+    batch_names = {"batch"}
+
+    # New work: the container starts in the first invocation are new. FLAT
+    # containers are virtual and emit no start hook.
+    first_starts = plugin.starts.get(1, [])
+    expected_new_containers = (
+        [(name, False) for name in containers]
+        if nesting_type is NestingType.NESTED
+        else []
+    )
+    assert named(first_starts, container_names) == sorted(expected_new_containers)
+    assert named(first_starts, batch_names) == [("batch", False)]
+
+    # Resumed in flight: NESTED containers start again as replayed. FLAT
+    # containers stay virtual and emit no start hook.
+    resumed_starts = [
+        hook
+        for invocation, hooks in plugin.starts.items()
+        if invocation > 1
+        for hook in hooks
+    ]
+    expected_replayed_containers = (
+        [(name, True) for name in containers]
+        if nesting_type is NestingType.NESTED
+        else []
+    )
+    assert named(resumed_starts, container_names) == sorted(
+        expected_replayed_containers
+    )
+    assert named(resumed_starts, batch_names) == [("batch", True)]
+
+    # The branch end hooks use checkpoint existence. A FLAT branch is virtual,
+    # so it has no checkpoint and must report is_replayed=False here, matching
+    # main. A shared replay-status field would make it True.
+    assert named(all_ends, container_names) == [(name, False) for name in containers]
+    assert named(all_ends, batch_names) == [("batch", False)]
+
+    # Completed replay: the final invocation runs no container or batch hooks.
+    assert plugin.invocations >= 3
+    final_starts = plugin.starts.get(plugin.invocations, [])
+    final_ends = plugin.ends.get(plugin.invocations, [])
+    assert named(final_starts, container_names | batch_names) == []
+    assert named(final_ends, container_names | batch_names) == []
