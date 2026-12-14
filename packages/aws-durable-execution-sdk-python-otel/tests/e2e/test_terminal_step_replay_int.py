@@ -298,6 +298,17 @@ def test_three_invocation_wait_resume_and_retry_control(
     provider, exporter, factory = _otel_setup(view)
     ran: list[str] = []
     attempts: list[int] = []
+    start_updated_names: list[set[str]] = []
+
+    class UpdateObserver(DurableInstrumentationPlugin):
+        def on_invocation_start(self, info: InvocationStartInfo) -> None:
+            start_updated_names.append(
+                {op.name or op.operation_id for op in info.updated_operations.values()}
+            )
+
+    class UpdateObserverFactory:
+        def create_plugin(self, _info: InvocationStartInfo) -> UpdateObserver:
+            return UpdateObserver()
 
     def step_a(_ctx: Any) -> str:
         ran.append("A")
@@ -318,7 +329,9 @@ def test_three_invocation_wait_resume_and_retry_control(
 
     try:
         with DurableFunctionTestRunner(
-            handler=durable_execution(handler, plugins=[factory]),
+            handler=durable_execution(
+                handler, plugins=[factory, UpdateObserverFactory()]
+            ),
             poll_interval=0.01,
         ) as runner:
             result = runner.run(input="{}", execution_timeout=15)
@@ -327,6 +340,10 @@ def test_three_invocation_wait_resume_and_retry_control(
         assert result.result is not None and json.loads(result.result) == "a-b"
         assert ran == ["A", "B"]
         assert len(attempts) == 3
+        # Invocation 3 replays step-a via the ordinary replay path (not listed in
+        # UpdatedOperationIds) while step-b is listed in UpdatedOperationIds.
+        assert "step-a" not in start_updated_names[2]
+        assert "step-b" in start_updated_names[2]
 
         spans = exporter.get_finished_spans()
         assert len(_step_spans(spans, "step-a")) == 1
@@ -372,7 +389,7 @@ def test_non_step_completions_on_resume_export_spans(
         if not callback_holder:
             callback_holder.append(cb.callback_id)
         cb_result = cb.result()
-        invoked = context.invoke("target-fn", {}, name="chained-op")
+        invoked: Any = context.invoke("target-fn", {}, name="chained-op")
         return {"cb": cb_result, "invoked": invoked}
 
     try:
