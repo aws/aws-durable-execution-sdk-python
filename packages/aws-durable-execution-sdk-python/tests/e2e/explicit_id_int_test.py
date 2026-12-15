@@ -353,7 +353,7 @@ def test_create_callback_runs_under_explicit_id_and_replays_callback_id() -> Non
     assert callback.sub_type == OperationSubType.CALLBACK
 
 
-def test_callback_outer_container_uses_explicit_id_and_native_inner_shape() -> None:
+def test_wait_for_callback_uses_explicit_id_on_its_child_context() -> None:
     submitter_calls: list[str] = []
 
     def submitter(_callback_id: str, _context: Any) -> None:
@@ -378,24 +378,25 @@ def test_callback_outer_container_uses_explicit_id_and_native_inner_shape() -> N
     assert json.loads(result.result or "") == '"approved"'
     assert submitter_calls == ["submitter"]
 
-    outer = _by_id(result, _hashed("dag-node-callback"))
-    assert outer.operation_type is OperationType.CONTEXT
-    assert outer.sub_type == OperationSubType.CALLBACK
-    assert outer.name == "approval"
-    assert outer.parent_id is None
+    wait_for_callback = _by_id(result, _hashed("dag-node-callback"))
+    assert wait_for_callback.operation_type is OperationType.CONTEXT
+    assert wait_for_callback.sub_type == OperationSubType.WAIT_FOR_CALLBACK
+    assert wait_for_callback.name == "approval"
+    assert wait_for_callback.parent_id is None
 
-    inner = _by_id(result, _child_id(outer.operation_id, 1))
-    assert inner.sub_type == OperationSubType.WAIT_FOR_CALLBACK
-    assert inner.name == "approval"
-    assert inner.parent_id == outer.operation_id
-
-    callback = _by_id(result, _child_id(inner.operation_id, 1))
+    callback = _by_id(result, _child_id(wait_for_callback.operation_id, 1))
     assert callback.operation_type is OperationType.CALLBACK
-    assert callback.parent_id == inner.operation_id
+    assert callback.parent_id == wait_for_callback.operation_id
 
-    submitter_step = _by_id(result, _child_id(inner.operation_id, 2))
+    submitter_step = _by_id(result, _child_id(wait_for_callback.operation_id, 2))
     assert submitter_step.operation_type is OperationType.STEP
-    assert submitter_step.parent_id == inner.operation_id
+    assert submitter_step.parent_id == wait_for_callback.operation_id
+
+    assert not any(
+        op.operation_type is OperationType.CONTEXT
+        and op.sub_type == OperationSubType.CALLBACK
+        for op in result.get_all_operations()
+    )
 
     tail = _by_name(result, "tail")
     assert tail.operation_id == _hashed("1")
@@ -781,8 +782,9 @@ def _run_callback_error_case(
     kind: str,
     complete_before_result: bool,
     explicit: bool,
-) -> tuple[list[str], str]:
+) -> tuple[list[str], list[tuple[str, str] | None], str]:
     observed: list[str] = []
+    causes: list[tuple[str, str] | None] = []
     runner_box: list[DurableFunctionTestRunner] = []
     config = WaitForCallbackConfig(
         timeout=Duration.from_seconds(1 if kind == "timeout" else 0),
@@ -821,6 +823,10 @@ def _run_callback_error_case(
                 )
         except Exception as exc:  # noqa: BLE001
             observed.append(type(exc).__name__)
+            cause = exc.__cause__
+            causes.append(
+                (type(cause).__name__, str(cause)) if cause is not None else None
+            )
             context.wait(Duration.from_seconds(1), name="tail")
             return type(exc).__name__
         msg = "callback did not fail"
@@ -847,7 +853,7 @@ def _run_callback_error_case(
         result = runner.wait_for_result(execution_arn=arn, timeout=60)
 
     assert result.status.value == "SUCCEEDED"
-    return observed, json.loads(result.result or '""')
+    return observed, causes, json.loads(result.result or '""')
 
 
 @pytest.mark.parametrize(
@@ -863,21 +869,26 @@ def _run_callback_error_case(
 def test_explicit_callback_error_matches_native_on_live_and_replay(
     kind: str, expected_type: str, complete_before_result: bool
 ) -> None:
-    native = _run_callback_error_case(
+    native, native_causes, native_result = _run_callback_error_case(
         kind=kind,
         complete_before_result=complete_before_result,
         explicit=False,
     )
-    explicit = _run_callback_error_case(
+    explicit, explicit_causes, explicit_result = _run_callback_error_case(
         kind=kind,
         complete_before_result=complete_before_result,
         explicit=True,
     )
 
     assert explicit == native
-    assert explicit[1] == expected_type
-    assert len(explicit[0]) >= 2
-    assert set(explicit[0]) == {expected_type}
+    assert explicit_result == expected_type
+    assert len(explicit) >= 2
+    assert set(explicit) == {expected_type}
+    if kind == "submitter":
+        # The explicit path keeps the submitter's StepError as the cause,
+        # on the live invocation and on replay.
+        assert explicit_causes == native_causes
+        assert set(explicit_causes) == {("StepError", "submitter failed")}
 
 
 @pytest.mark.parametrize(
@@ -954,7 +965,7 @@ def test_explicit_callback_error_matches_native_on_live_and_replay(
         ),
         (
             OperationType.CONTEXT,
-            OperationSubType.CALLBACK,
+            OperationSubType.WAIT_FOR_CALLBACK,
             lambda context: context._wait_for_callback_with_explicit_id(  # noqa: SLF001
                 "logical",
                 lambda _callback_id, _context: None,

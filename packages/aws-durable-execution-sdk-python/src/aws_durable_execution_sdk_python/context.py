@@ -1127,13 +1127,17 @@ class DurableContext(DurableContextProtocol):
         step_name: str | None,
         config: ChildConfig | None,
         sub_type: str,
+        explicit_id: str | None = None,
     ) -> T:
         """Run ``func`` in a child context that records ``sub_type``.
 
         ``run_in_child_context`` resolves the caller's ``config.sub_type``
         into ``sub_type``; ``wait_for_callback`` passes its own SDK subtype.
+        An explicit id puts that operation id on this child context.
         """
-        return self._run_in_child_context_impl(func, step_name, config, sub_type, None)
+        return self._run_in_child_context_impl(
+            func, step_name, config, sub_type, explicit_id
+        )
 
     def _run_in_child_context_with_explicit_id(
         self,
@@ -1323,22 +1327,7 @@ class DurableContext(DurableContextProtocol):
     ) -> Any:
         step_name: str | None = self._resolve_step_name(name, submitter)
         logger.debug("wait_for_callback name: %s", step_name)
-
-        def wait_in_child_context(context: DurableContext):
-            return wait_for_callback_handler(context, submitter, step_name, config)
-
-        # run_in_child_context is generic and raises ChildContextError with the
-        # inner failure on __cause__; translate to callback-typed errors here, at
-        # the call site, so it re-fires identically on replay.
-        try:
-            return self._run_in_child_context(
-                wait_in_child_context,
-                step_name,
-                None,
-                OperationSubType.WAIT_FOR_CALLBACK.value,
-            )
-        except ChildContextError as e:
-            self._raise_callback_error(e)
+        return self._wait_for_callback_impl(submitter, step_name, config, None)
 
     def _wait_for_callback_with_explicit_id(
         self,
@@ -1347,25 +1336,43 @@ class DurableContext(DurableContextProtocol):
         name: str | None = None,
         config: WaitForCallbackConfig | None = None,
     ) -> Any:
-        """Run a callback task under a caller-supplied logical container id.
+        """Run wait-for-callback under a caller-supplied logical operation id.
 
-        The outer callback container takes the explicit id. The native
-        wait-for-callback operation and its inner operations keep their shape
+        The explicit id goes on the native ``WaitForCallback`` child context.
+        The callback operation and the submitter step keep their native ids
         inside it. The context counter is not advanced.
         """
         step_name: str | None = self._resolve_step_name(name, submitter)
         logger.debug("wait_for_callback name: %s", step_name)
+        return self._wait_for_callback_impl(submitter, step_name, config, operation_id)
 
+    def _wait_for_callback_impl(
+        self,
+        submitter: Callable[[str, WaitForCallbackContext], None],
+        step_name: str | None,
+        config: WaitForCallbackConfig | None,
+        explicit_id: str | None,
+    ) -> Any:
         def wait_in_child_context(context: DurableContext):
-            return context.wait_for_callback(submitter, name=step_name, config=config)
+            return wait_for_callback_handler(context, submitter, step_name, config)
 
+        # run_in_child_context is generic and raises ChildContextError with the
+        # inner failure on __cause__; translate to callback-typed errors here, at
+        # the call site, so it re-fires identically on replay.
         try:
-            return self._run_in_child_context_impl(
+            if explicit_id is None:
+                return self._run_in_child_context(
+                    wait_in_child_context,
+                    step_name,
+                    None,
+                    OperationSubType.WAIT_FOR_CALLBACK.value,
+                )
+            return self._run_in_child_context(
                 wait_in_child_context,
                 step_name,
                 None,
-                OperationSubType.CALLBACK.value,
-                operation_id,
+                OperationSubType.WAIT_FOR_CALLBACK.value,
+                explicit_id,
             )
         except ChildContextError as e:
             self._raise_callback_error(e)
