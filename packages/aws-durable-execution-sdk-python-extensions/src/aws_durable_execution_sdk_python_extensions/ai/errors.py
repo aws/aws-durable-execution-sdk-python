@@ -165,12 +165,83 @@ class LlmMaxTokensError(AiError):
     """
 
 
+class LlmGatewayError(AiError):
+    """The Amazon Bedrock Gateway could not be reached, or answered with an
+    HTTP error.
+
+    Experimental. It can change or be removed in any release.
+
+    :attr:`status` is the HTTP status when the gateway answered. :attr:`refusal`
+    is the ``x-amzn-gateway-refusal`` code, such as
+    ``gateway_spending_limit_exceeded``. :attr:`retry_after` is the
+    ``retry-after`` value in seconds. They are ``None`` when the gateway did
+    not send them. A custom retry strategy can read these fields.
+    """
+
+    def __init__(
+        self,
+        message: str | None = None,
+        error_type: str | None = None,
+        data: str | None = None,
+        stack_trace: list[str] | None = None,
+        *,
+        status: int | None = None,
+        refusal: str | None = None,
+        retry_after: float | None = None,
+    ) -> None:
+        if status is not None:
+            data = _with_field(data, "status", status)
+        if refusal is not None:
+            data = _with_field(data, "refusal", refusal)
+        if retry_after is not None:
+            data = _with_field(data, "retry_after", retry_after)
+        super().__init__(
+            message=message, error_type=error_type, data=data, stack_trace=stack_trace
+        )
+
+    @property
+    def status(self) -> int | None:
+        """The HTTP status, when the gateway answered."""
+        value = _data_field(self.data, "status")
+        return value if isinstance(value, int) else None
+
+    @property
+    def refusal(self) -> str | None:
+        """The ``x-amzn-gateway-refusal`` code, such as
+        ``gateway_spending_limit_exceeded``."""
+        value = _data_field(self.data, "refusal")
+        return value if isinstance(value, str) else None
+
+    @property
+    def retry_after(self) -> float | None:
+        """The ``retry-after`` value in seconds, when the gateway sent one."""
+        value = _data_field(self.data, "retry_after")
+        return value if isinstance(value, (int, float)) else None
+
+
+class LlmGatewayBudgetExceededError(LlmGatewayError):
+    """Amazon Bedrock Gateway refused the request because a spend or rate
+    limit is used up.
+
+    Experimental. It can change or be removed in any release.
+
+    The gateway answers HTTP 429 and sets
+    ``x-amzn-gateway-refusal: gateway_spending_limit_exceeded``. The request
+    stays over the limit until the limit refills, so a retry fails. The
+    default retry strategy still retries it: pass a ``retry_strategy`` to
+    :func:`llm` that stops on this error. :attr:`retry_after` says when to
+    try again.
+    """
+
+
 for _error_class in (
     AiError,
     DeciderError,
     DeciderInvalidResponseError,
     LlmStoppedError,
     LlmMaxTokensError,
+    LlmGatewayError,
+    LlmGatewayBudgetExceededError,
 ):
     # Each class takes the four keywords that the registry passes: message,
     # error_type, data, and stack_trace.
