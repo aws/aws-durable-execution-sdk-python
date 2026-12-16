@@ -15,6 +15,8 @@ The exports match ``@aws/durable-execution-sdk-js-extensions/ai``:
   is :func:`bedrock_transport`.
 - :func:`agentcore_transport`, :func:`sagemaker_transport`, and
   :func:`lambda_transport` reach a Strands Decider on AWS.
+- :func:`gateway_transport` sends an ``llm`` request through Amazon Bedrock
+  Gateway.
 """
 
 from aws_durable_execution_sdk_python_extensions.ai.decider import Decider, decider
@@ -22,6 +24,8 @@ from aws_durable_execution_sdk_python_extensions.ai.errors import (
     AiError,
     DeciderError,
     DeciderInvalidResponseError,
+    LlmGatewayBudgetExceededError,
+    LlmGatewayError,
     LlmMaxTokensError,
     LlmStoppedError,
 )
@@ -35,6 +39,10 @@ from aws_durable_execution_sdk_python_extensions.ai.llm import (
     LlmTransport,
     bedrock_transport,
     llm,
+)
+from aws_durable_execution_sdk_python_extensions.ai.gateway import (
+    GatewayConfig,
+    gateway_transport,
 )
 from aws_durable_execution_sdk_python_extensions.ai.subtypes import AiOperationSubType
 from aws_durable_execution_sdk_python_extensions.ai.transports import (
@@ -57,7 +65,10 @@ __all__ = [
     "DeciderInvalidResponseError",
     "DeciderRequest",
     "DeciderTransport",
+    "GatewayConfig",
     "Llm",
+    "LlmGatewayBudgetExceededError",
+    "LlmGatewayError",
     "LlmMaxTokensError",
     "LlmReply",
     "LlmRequest",
@@ -66,6 +77,7 @@ __all__ = [
     "agentcore_transport",
     "bedrock_transport",
     "decider",
+    "gateway_transport",
     "lambda_transport",
     "llm",
     "sagemaker_transport",

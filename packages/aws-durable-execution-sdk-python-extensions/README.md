@@ -143,7 +143,7 @@ def handler(ticket: dict, context: DurableContext) -> dict:
     return {"team": team, "summary": summary}
 ```
 
-The decision model can run on any HTTP server, SageMaker, Lambda, or AgentCore Runtime. `llm()` uses Amazon Bedrock by default and accepts a custom transport for any other model host.
+The decision model can run on any HTTP server, SageMaker, Lambda, or AgentCore Runtime. `llm()` uses Amazon Bedrock by default and accepts a custom transport for any other model host. For Amazon Bedrock Gateway, pass `gateway_transport(GatewayConfig(endpoint=..., model=...))`.
 
 The [AI operations guide](https://github.com/aws/aws-durable-execution-sdk-python/blob/main/packages/aws-durable-execution-sdk-python-extensions/docs/ai.md) covers every operation, host, config option, transport, limit, error, permission, and testing approach.
 

@@ -203,6 +203,34 @@ short = model.ask(context, "Summarize.", text, max_tokens=100)
 - `system` adds your own instructions after the built-in system prompt. `guardrail=BedrockGuardrail(identifier=..., version=...)` applies a Bedrock guardrail. `client` replaces the default `bedrock-runtime` client, for example to set a Region. A client that you pass is used as it is and keeps its own user agent.
 - Converse's `end_turn` and `stop_sequence` become `"end"`. Other stop reasons pass through, and a reply with none has `stop_reason=None`.
 
+### `gateway_transport()`
+
+`gateway_transport()` sends the request through [Amazon Bedrock Gateway](https://docs.aws.amazon.com/bedrock/latest/userguide/gateway.html), which serves the Anthropic Messages API. The gateway is in preview.
+
+```python
+from aws_durable_execution_sdk_python_extensions.ai import GatewayConfig, gateway_transport, llm
+
+model = llm(
+    gateway_transport(
+        GatewayConfig(
+            endpoint=(
+                "https://bedrock-runtime.us-east-1.amazonaws.com"
+                "/gateway/gw_EXAMPLE/anthropic"
+            ),
+            model="claude-latest",
+        )
+    )
+)
+```
+
+- `endpoint` is the gateway's Anthropic base URL. The transport appends `/v1/messages`. The gateway must be in the endpoint's Region and have an active policy that serves `model` on Messages.
+- `model` defaults to `DEFAULT_LLM_MODEL_ID`, a system inference profile ID. That ID works only when the gateway's policy sets `allow_provider_model_passthrough: true`; the default is false. Otherwise set `model` to a name the gateway serves, such as an alias, from the gateway's `GET .../anthropic/v1/models` list. The gateway refuses a bare model ID.
+- By default the transport signs with SigV4 for the `bedrock` service, using the boto3 credential chain. `region` defaults to the Region in the endpoint host, then `AWS_REGION`. `session` replaces the default boto3 session, and `credentials` supplies static credentials or a callable that returns them.
+- For an Amazon Bedrock API key or an identity-provider token, set `bearer_token`, or pass `authorization: Bearer <token>` or `x-api-key` in `headers`. The transport then does not sign the request. The gateway takes exactly one credential, so do not set a bearer header and AWS credentials together.
+- Anthropic's `end_turn` and `stop_sequence` become `"end"`. `max_tokens` becomes `"max_tokens"`. Other stop reasons pass through, and a reply with none has `stop_reason=None`.
+- A used-up spend or rate limit is HTTP 429 with `x-amzn-gateway-refusal: gateway_spending_limit_exceeded`. It becomes `LlmGatewayBudgetExceededError`, with `status`, `refusal`, and `retry_after`. The default retry strategy retries it, so see [Errors and retries](#errors-and-retries). Other HTTP errors become `LlmGatewayError`.
+- The transport does not follow redirects and does not support streaming. It does not check its arguments; the gateway rejects a request it cannot serve.
+
 ### A model that is not on Bedrock
 
 Pass your own transport: a function that takes an `LlmRequest` and returns an `LlmReply`.
@@ -259,14 +287,34 @@ Every error class extends `AiError`, which extends the SDK's `DurableOperationEr
 | `DeciderInvalidResponseError` | The decision model's reply is not JSON, has no answers, has the wrong type, has a number that is not finite, has a probability outside 0 to 1 or a score outside the scale (by more than 0.01), or names a choice that is not one of the options |
 | `LlmMaxTokensError` | The `ask` reply stops at `max_tokens`. A retry with the same limit stops at the same place. |
 | `LlmStoppedError` | The `ask` reply stops for another reason, such as a guardrail that intervened, or has no stop reason (`stop_reason=None`). `stop_reason` says why, or is `None` when the reply had none. |
+| `LlmGatewayError` | `gateway_transport()` cannot reach the gateway, or the gateway answers with an HTTP error. `status`, `refusal`, and `retry_after` hold the HTTP status, the `x-amzn-gateway-refusal` code, and the retry delay in seconds, when the gateway sends them. |
+| `LlmGatewayBudgetExceededError` | The gateway refuses the request because a spend or rate limit is used up: HTTP 429 and `x-amzn-gateway-refusal: gateway_spending_limit_exceeded`. |
 
-The step uses the handler's `default_retry_strategy`, or the SDK's default step retry strategy when the handler sets none. Pass `retry_strategy=` to `decider()` or `llm()` to replace either. A custom strategy can read `DeciderError.status` and `LlmStoppedError.stop_reason`. For example, it can stop on status 422, `LlmMaxTokensError`, and `DeciderInvalidResponseError`, because they repeat.
+The step uses the handler's `default_retry_strategy`, or the SDK's default step retry strategy when the handler sets none. Pass `retry_strategy=` to `decider()` or `llm()` to replace either. A custom strategy can read `DeciderError.status` and `LlmStoppedError.stop_reason`. For example, it can stop on status 422, `LlmMaxTokensError`, and `DeciderInvalidResponseError`, because they repeat. The default strategy retries `LlmGatewayBudgetExceededError`, but the limit stays used up until it refills, so every retry fails. With a gateway, pass a strategy that stops on it:
+
+```python
+from aws_durable_execution_sdk_python.retries import RetryDecision, RetryPresets
+
+_default = RetryPresets.default()
+
+
+def stop_on_budget(error: Exception, attempt: int) -> RetryDecision:
+    if isinstance(error, LlmGatewayBudgetExceededError):
+        return RetryDecision.no_retry()
+    return _default(error, attempt)
+
+
+model = llm(gateway_transport(config), retry_strategy=stop_on_budget)
+```
+
+`retry_after` on the error says when the limit can admit the request.
 
 ## Permissions
 
 | Call | The function's role needs |
 |---|---|
 | `ask` with `bedrock_transport()` (the default) | `bedrock:InvokeModel` on the model, and on the inference profile when the model ID names one. A guardrail also needs `bedrock:ApplyGuardrail`. |
+| `ask` with `gateway_transport()` | `bedrock:InvokeModel` on the gateway ARN and on every model the request can run on. Add `bedrock:ListGatewayModels` on the gateway to list models. A bearer token needs `bedrock:CallWithBearerToken` on `*`. |
 | `ask` with your own transport | No AWS permission, beyond what your transport calls |
 | `decider()` with an AWS transport | The permission in the [Where the model runs](#where-the-model-runs) table |
 | `decider()` with `endpoint` or your own transport | No AWS permission |
