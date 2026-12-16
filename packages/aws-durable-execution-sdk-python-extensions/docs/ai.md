@@ -224,7 +224,7 @@ model = llm(
 ```
 
 - `endpoint` is the gateway's Anthropic base URL. The transport appends `/v1/messages`. The gateway must be in the endpoint's Region and have an active policy that serves `model` on Messages.
-- `model` defaults to `DEFAULT_LLM_MODEL_ID`. Set it to a name the gateway serves, such as an alias or a system inference profile ID, from the gateway's `GET .../anthropic/v1/models` list. The gateway refuses a bare model ID.
+- `model` defaults to `DEFAULT_LLM_MODEL_ID`, a system inference profile ID. That ID works only when the gateway's policy sets `allow_provider_model_passthrough: true`; the default is false. Otherwise set `model` to a name the gateway serves, such as an alias, from the gateway's `GET .../anthropic/v1/models` list. The gateway refuses a bare model ID.
 - By default the transport signs with SigV4 for the `bedrock` service, using the boto3 credential chain. `region` defaults to the Region in the endpoint host, then `AWS_REGION`. `session` replaces the default boto3 session, and `credentials` supplies static credentials or a callable that returns them.
 - For an Amazon Bedrock API key or an identity-provider token, set `bearer_token`, or pass `authorization: Bearer <token>` or `x-api-key` in `headers`. The transport then does not sign the request. The gateway takes exactly one credential, so do not set a bearer header and AWS credentials together.
 - Anthropic's `end_turn` and `stop_sequence` become `"end"`. `max_tokens` becomes `"max_tokens"`. Other stop reasons pass through, and a reply with none has `stop_reason=None`.

@@ -12,7 +12,9 @@ from typing import Any
 
 import pytest
 from botocore.credentials import Credentials
+from botocore.exceptions import CredentialRetrievalError
 
+from aws_durable_execution_sdk_python.lambda_service import ErrorObject
 from aws_durable_execution_sdk_python_extensions.ai import (
     DEFAULT_LLM_MODEL_ID,
     GatewayConfig,
@@ -191,6 +193,114 @@ def test_does_not_sign_when_headers_carry_an_api_key(
     [(_, headers, _)] = server.requests
     assert "authorization" not in {key.lower() for key in headers}
     assert header(headers, "x-api-key") == "key"
+
+
+def test_does_not_sign_when_headers_carry_a_bearer_token(
+    server: Any, endpoint: str
+) -> None:
+    answer(server)
+
+    def fail_credentials() -> Credentials:
+        msg = "credentials must not be resolved"
+        raise AssertionError(msg)
+
+    transport = gateway_transport(
+        GatewayConfig(
+            endpoint=endpoint,
+            headers={"authorization": "Bearer header-token"},
+            credentials=fail_credentials,
+        )
+    )
+
+    transport(REQUEST)
+
+    [(_, headers, _)] = server.requests
+    assert header(headers, "authorization") == "Bearer header-token"
+    assert "x-amz-date" not in {key.lower() for key in headers}
+
+
+def test_an_endpoint_that_already_has_messages_and_a_query(
+    server: Any, endpoint: str
+) -> None:
+    answer(server)
+    transport = gateway_transport(
+        GatewayConfig(
+            endpoint=f"{endpoint}/v1/messages/?a=hello%20world&b=2",
+            bearer_token="token",
+        )
+    )
+
+    transport(REQUEST)
+
+    [(path, _, _)] = server.requests
+    assert path == ("/gateway/gw_test/anthropic/v1/messages?a=hello%20world&b=2")
+
+
+def test_an_invalid_header_is_wrapped_without_its_value(
+    server: Any, endpoint: str
+) -> None:
+    with pytest.raises(LlmGatewayError) as caught:
+        gateway_transport(
+            GatewayConfig(endpoint=endpoint, bearer_token="LEAK_MARKER_R1\n")
+        )(REQUEST)
+
+    wire = json.dumps(ErrorObject.from_exception(caught.value).to_dict(), default=str)
+    assert type(caught.value) is LlmGatewayError
+    assert "LEAK_MARKER_R1" not in wire
+    assert "ValueError" in str(caught.value)
+
+
+def test_a_credential_failure_is_wrapped_without_its_message(
+    server: Any, endpoint: str
+) -> None:
+    def fail_credentials() -> Credentials:
+        raise CredentialRetrievalError(provider="process", error_msg="LEAK_MARKER_R1")
+
+    transport = gateway_transport(
+        GatewayConfig(
+            endpoint=endpoint,
+            region="us-east-1",
+            credentials=fail_credentials,
+        )
+    )
+
+    with pytest.raises(LlmGatewayError) as caught:
+        transport(REQUEST)
+
+    wire = json.dumps(ErrorObject.from_exception(caught.value).to_dict(), default=str)
+    assert type(caught.value) is LlmGatewayError
+    assert "LEAK_MARKER_R1" not in wire
+    assert "CredentialRetrievalError" in str(caught.value)
+
+
+def test_the_default_boto3_session_region_is_used(
+    server: Any,
+    endpoint: str,
+    tmp_path: Any,
+    monkeypatch: Any,
+) -> None:
+    config = tmp_path / "config"
+    config.write_text("[default]\nregion = eu-west-1\n")
+    monkeypatch.setenv("AWS_CONFIG_FILE", str(config))
+    for name in (
+        "AWS_REGION",
+        "AWS_DEFAULT_REGION",
+        "AWS_PROFILE",
+        "AWS_DEFAULT_PROFILE",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    answer(server)
+    transport = gateway_transport(
+        GatewayConfig(
+            endpoint=endpoint,
+            credentials=Credentials("AKID", "SECRET"),
+        )
+    )
+
+    transport(REQUEST)
+
+    [(_, headers, _)] = server.requests
+    assert "/eu-west-1/bedrock/aws4_request" in headers["Authorization"]
 
 
 def test_a_spend_limit_refusal_becomes_a_budget_error(

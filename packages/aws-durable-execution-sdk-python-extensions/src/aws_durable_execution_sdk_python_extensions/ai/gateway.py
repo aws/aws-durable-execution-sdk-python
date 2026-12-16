@@ -63,7 +63,9 @@ class GatewayConfig:
     The transport appends ``/v1/messages``."""
     model: str = DEFAULT_LLM_MODEL_ID
     """A model name the gateway serves on Messages, such as an alias or a
-    system inference profile ID. A bare model ID is refused."""
+    system inference profile ID. A system inference profile ID needs
+    ``allow_provider_model_passthrough: true`` in the gateway's policy. A bare
+    model ID is refused."""
     region: str | None = None
     """The Region for SigV4. The default is the Region in the endpoint host,
     then ``AWS_REGION``."""
@@ -226,8 +228,10 @@ def gateway_transport(config: GatewayConfig) -> LlmTransport:
 
     The gateway must have an active policy that serves ``config.model`` on
     Messages. Use a model name from the gateway's
-    ``GET .../anthropic/v1/models`` list, such as an alias or a system
-    inference profile ID. A bare model ID is refused.
+    ``GET .../anthropic/v1/models`` list, such as an alias. A system inference
+    profile ID, including the default, needs
+    ``allow_provider_model_passthrough: true`` in the gateway's policy. A bare
+    model ID is refused.
 
     By default the transport signs each request with SigV4 for the
     ``bedrock`` service, using the AWS SDK credential chain. The function's
@@ -275,7 +279,9 @@ def gateway_transport(config: GatewayConfig) -> LlmTransport:
     url = _messages_url(_parse_endpoint(config.endpoint))
     where = f"{url.scheme}://{url.netloc}{url.path}"
     href = urllib.parse.urlunsplit(url)
-    region = _region_for(config, url, config.session)
+    # One session supplies both the Region and the credentials, so a Region
+    # in the shared config file works.
+    session = config.session
     headers = {
         "content-type": "application/json",
         "anthropic-version": _ANTHROPIC_VERSION,
@@ -291,7 +297,11 @@ def gateway_transport(config: GatewayConfig) -> LlmTransport:
         and not _has_header(headers, "authorization")
         and not _has_header(headers, "x-api-key")
     )
-    session = config.session
+    if use_sigv4 and session is None:
+        import boto3
+
+        session = boto3.Session()
+    region = _region_for(config, url, session)
 
     def send(request: LlmRequest) -> LlmReply:
         body = json.dumps(
@@ -303,33 +313,37 @@ def gateway_transport(config: GatewayConfig) -> LlmTransport:
             },
             ensure_ascii=False,
         ).encode()
-        if use_sigv4:
-            if region is None:
-                raise LlmGatewayError(
-                    f"The gateway at {where} has no Region. Set region, or use "
-                    "an endpoint that names it."
-                )
-            http_request = _signed_request(
-                href,
-                body,
-                headers,
-                _credentials_for(config, session),
-                region,
-            )
-        else:
-            http_request = urllib.request.Request(  # noqa: S310 - the scheme is checked
-                href,
-                data=body,
-                headers=headers,
-                method="POST",
-            )
         try:
+            if use_sigv4:
+                if region is None:
+                    raise LlmGatewayError(
+                        f"The gateway at {where} has no Region. Set region, or use "
+                        "an endpoint that names it."
+                    )
+                http_request = _signed_request(
+                    href,
+                    body,
+                    headers,
+                    _credentials_for(config, session),
+                    region,
+                )
+            else:
+                http_request = urllib.request.Request(  # noqa: S310 - the scheme is checked
+                    href,
+                    data=body,
+                    headers=headers,
+                    method="POST",
+                )
             with _OPENER.open(http_request) as response:
                 response_body = response.read()
         except urllib.error.HTTPError as error:
-            raise _status_error(
-                where, error.code, error.headers, error.read()
-            ) from error
+            try:
+                error_body = error.read()
+            except (OSError, http.client.HTTPException):
+                error_body = b""
+            raise _status_error(where, error.code, error.headers, error_body) from error
+        except LlmGatewayError:
+            raise
         except (urllib.error.URLError, OSError, http.client.HTTPException) as error:
             # The cause's message can repeat the full URL, and the message is
             # checkpointed. So the message names only the cause's type.
@@ -338,6 +352,16 @@ def gateway_transport(config: GatewayConfig) -> LlmTransport:
                 message=(
                     f"The gateway at {where} could not be reached "
                     f"({type(reason).__name__})."
+                )
+            ) from error
+        except Exception as error:
+            # Credentials, signing, and header construction can fail with a
+            # message that holds a secret, such as credential_process stderr
+            # or an invalid header value. Keep only the exception type.
+            raise LlmGatewayError(
+                message=(
+                    f"The gateway at {where} could not be called "
+                    f"({type(error).__name__})."
                 )
             ) from error
         try:
