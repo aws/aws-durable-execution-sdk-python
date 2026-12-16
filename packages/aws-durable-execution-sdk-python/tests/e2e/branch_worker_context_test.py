@@ -132,7 +132,7 @@ def test_partial_branch_resume_uses_fresh_invocation_bindings(
     ]
     assert len(errors) == (len(statuses) if failed_start else 0)
     assert all(
-        record.exc_info is not None
+        isinstance(record.exc_info, tuple)
         and str(record.exc_info[1]) == "expected failed Start"
         for record in errors
     )
