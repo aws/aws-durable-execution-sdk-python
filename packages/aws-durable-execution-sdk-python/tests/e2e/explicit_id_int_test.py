@@ -15,6 +15,7 @@ from unittest.mock import Mock, patch
 import pytest
 
 from aws_durable_execution_sdk_python.config import (
+    ChildConfig,
     Duration,
     MapConfig,
     NestingType,
@@ -1130,3 +1131,81 @@ def test_native_batch_replay_flags_match_main(
     final_ends = plugin.ends.get(plugin.invocations, [])
     assert named(final_starts, container_names | batch_names) == []
     assert named(final_ends, container_names | batch_names) == []
+
+
+def test_explicit_virtual_child_emits_inner_update_and_replay_hooks(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Explicit-ID virtual children dispatch inner replay and update hooks.
+
+    The virtual child itself has no checkpoint and stays live
+    (is_replaying() == False, direct logs un-deduplicated), while its inner
+    operations emit replay/update hooks from their own checkpoints.
+    """
+    plugin = _InvocationReplayRecorder()
+    changes: list[list[str | None]] = []
+    invocation_two_ended = threading.Event()
+
+    def capture_change(info: OperationChangeInfo) -> None:
+        changes.append([op.name for op in info.updated_operations.values()])
+
+    def capture_invocation_end(_info: Any) -> None:
+        if plugin.invocations >= 2:
+            invocation_two_ended.set()
+
+    plugin.on_operation_change = capture_change  # type: ignore[method-assign]
+    plugin.on_invocation_end = capture_invocation_end  # type: ignore[method-assign]
+    child_replaying: list[bool] = []
+
+    def child(child_context: DurableContext) -> str:
+        child_replaying.append(child_context.is_replaying())
+        child_context.logger.info("direct-child-log")
+        cb = child_context.create_callback(name="inner-cb")
+        child_context.wait(Duration.from_seconds(1), name="inner-wait")
+        return str(cb.result())
+
+    def handler(_event: Any, context: DurableContext) -> str:
+        return context._run_in_child_context_with_explicit_id(  # noqa: SLF001
+            "explicit-vchild",
+            child,
+            name="explicit-vchild",
+            config=ChildConfig(is_virtual=True),
+        )
+
+    wrapped = durable_execution(handler, plugins=[plugin_factory(plugin)])
+    with caplog.at_level(logging.INFO):
+        with DurableFunctionTestRunner(handler=wrapped) as runner:
+            arn = runner.run_async(input="{}")
+            callback_id = runner.wait_for_callback(arn, name="inner-cb", timeout=60)
+            assert invocation_two_ended.wait(timeout=30)
+            runner.send_callback_success(callback_id, b'"ok"')
+            result = runner.wait_for_result(execution_arn=arn, timeout=60)
+
+    assert result.status.value == "SUCCEEDED"
+    assert json.loads(result.result or "") == '"ok"'
+
+    # Operation IDs and parentage preserved for virtual child.
+    vchild_id = _hashed("explicit-vchild")
+    assert all(op.operation_id != vchild_id for op in result.get_all_operations())
+    inner_cb = _by_name(result, "inner-cb")
+    inner_wait = _by_name(result, "inner-wait")
+    assert inner_cb.operation_id == _child_id(vchild_id, 1)
+    assert inner_wait.operation_id == _child_id(vchild_id, 2)
+    assert inner_cb.parent_id is None
+    assert inner_wait.parent_id is None
+
+    # Virtual child remained live across invocations.
+    assert len(child_replaying) >= 3
+    assert all(value is False for value in child_replaying)
+    messages = [record.getMessage() for record in caplog.records]
+    assert messages.count("direct-child-log") == len(child_replaying)
+
+    # Inner wait updated between invocations emitted its end hook once and change hook.
+    all_ends = [hook for hooks in plugin.ends.values() for hook in hooks]
+    assert all_ends.count(("inner-wait", False)) == 1
+    assert any("inner-wait" in names for names in changes)
+
+    # Inner callback emitted its replay start hook on invocation 2 and end hook once on completion.
+    assert ("inner-cb", True) in plugin.starts.get(2, [])
+    assert all_ends.count(("inner-cb", False)) == 1
+    assert any("inner-cb" in names for names in changes)

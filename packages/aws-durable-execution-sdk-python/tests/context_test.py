@@ -3681,4 +3681,53 @@ def test_explicit_virtual_child_checkpoint_is_rejected_before_replay_hooks() -> 
         )
 
 
+@pytest.mark.parametrize("updated", [False, True])
+def test_replay_aware_emits_hooks_from_checkpoint_when_context_is_new(
+    updated: bool,
+) -> None:
+    """Explicit virtual child (and nested descendants) dispatch inner hooks from checkpoints."""
+    state = _replay_state({})
+    root = DurableContext(
+        state=state,
+        execution_context=ExecutionContext(durable_execution_arn="arn"),
+        replay_status=ReplayStatus.NEW,
+    )
+    observed: list[tuple[bool, bool]] = []
+
+    def virtual_child(child_ctx: DurableContext) -> None:
+        nested_ctx = child_ctx.create_child_context("nested")
+        for target_ctx in (child_ctx, nested_ctx):
+            next_id = target_ctx._peek_next_operation_id()  # noqa: SLF001
+            operation = _wait_op(next_id, OperationStatus.STARTED)
+            state._operations[next_id] = operation  # noqa: SLF001
+            if updated:
+                state._updated_operation_ids.add(next_id)  # noqa: SLF001
+
+            with (
+                patch.object(state, "emit_operation_replay_hook") as replay_hook,
+                patch.object(state, "emit_operation_update_hook") as update_hook,
+                target_ctx._replay_aware() as yielded_status,  # noqa: SLF001
+            ):
+                target_ctx._create_step_id()  # noqa: SLF001
+                assert yielded_status is ReplayStatus.NEW
+
+            observed.append(
+                (target_ctx.is_replaying(), yielded_status is ReplayStatus.REPLAY)
+            )
+            if updated:
+                update_hook.assert_called_once_with(operation)
+                replay_hook.assert_not_called()
+            else:
+                replay_hook.assert_called_once_with(operation)
+                update_hook.assert_not_called()
+
+    root._run_in_child_context_with_explicit_id(  # noqa: SLF001
+        "vchild",
+        virtual_child,
+        name="vchild",
+        config=ChildConfig(is_virtual=True),
+    )
+    assert observed == [(False, False), (False, False)]
+
+
 # endregion per-context replay status
