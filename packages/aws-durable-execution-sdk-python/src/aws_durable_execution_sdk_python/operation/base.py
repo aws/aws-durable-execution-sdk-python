@@ -9,6 +9,8 @@ from typing import TYPE_CHECKING, Generic, TypeVar
 from aws_durable_execution_sdk_python.exceptions import InvalidStateError
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from aws_durable_execution_sdk_python.identifier import OperationIdentifier
     from aws_durable_execution_sdk_python.state import (
         CheckpointedResult,
@@ -179,6 +181,14 @@ class OperationExecutor(ABC, Generic[T]):
             InvalidStateError: If the check result is in an invalid state
             May raise operation-specific errors from check_result_status() or execute()
         """
+        return self._process(self.execute)
+
+    def _process(self, execute: Callable[[CheckpointedResult], T]) -> T:
+        """Run the checkpoint checks, then call ``execute`` when ready.
+
+        ``execute`` is a parameter so an operation can pass per-call state into
+        its execution path without storing that state on the executor.
+        """
         # Check 1: Entry (handles replay and existing checkpoints)
         result = self.check_result_status()
 
@@ -195,7 +205,7 @@ class OperationExecutor(ABC, Generic[T]):
             if result.checkpointed_result is None:
                 msg = "CheckResult is marked ready to execute but checkpointed result is not set."
                 raise InvalidStateError(msg)
-            return self.execute(result.checkpointed_result)
+            return execute(result.checkpointed_result)
 
         # Invalid state - neither terminal nor ready to execute
         msg = "Invalid CheckResult state: neither terminal nor ready to execute"

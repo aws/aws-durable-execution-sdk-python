@@ -120,6 +120,19 @@ class ExecutionContext:
     durable_execution_arn: str
 
 
+@dataclass(frozen=True)
+class _OperationReplayState:
+    """The replay state of one operation call.
+
+    An explicit-ID operation derives this state from its own checkpoint. The
+    operation body receives this value as an argument. It never reads or writes
+    the context's counter replay status.
+    """
+
+    operation_identifier: OperationIdentifier
+    replay_status: ReplayStatus
+
+
 def durable_step(
     func: Callable[Concatenate[StepContext, Params], T],
 ) -> Callable[Params, Callable[[StepContext], T]]:
@@ -409,7 +422,11 @@ class DurableContext(DurableContextProtocol):
         )
 
     def create_child_context(
-        self, operation_id: str, *, is_virtual: bool = False
+        self,
+        operation_id: str,
+        *,
+        is_virtual: bool = False,
+        replay_status: ReplayStatus | None = None,
     ) -> DurableContext:
         """Create a child context for the given operation.
 
@@ -421,6 +438,9 @@ class DurableContext(DurableContextProtocol):
                 level up the hierarchy). When `False` (default), produce a
                 regular child whose inner operations report to
                 `operation_id`.
+            replay_status: The replay status for the child. An explicit-ID
+                operation passes its own checkpoint-derived status. A normal
+                operation inherits this context's current status.
 
         Returns:
             A new `DurableContext` child for the current context.
@@ -441,10 +461,13 @@ class DurableContext(DurableContextProtocol):
             lambda_context=self.lambda_context,
             parent_id=child_parent_id,
             step_id_prefix=operation_id,
-            # Inherit the creator's current replay status; the child refines
-            # itself to NEW via look-ahead against its own step ids.
+            # A normal child inherits the creator's current replay status. An
+            # explicit-ID operation passes the status derived from its own
+            # checkpoint instead.
             replay_status=(
-                ReplayStatus.REPLAY if self.is_replaying() else ReplayStatus.NEW
+                replay_status
+                if replay_status is not None
+                else (ReplayStatus.REPLAY if self.is_replaying() else ReplayStatus.NEW)
             ),
             logger=self.logger.with_log_info(
                 LogInfo(
@@ -529,8 +552,8 @@ class DurableContext(DurableContextProtocol):
         operation_identifier: OperationIdentifier | None = None,
         *,
         is_virtual: bool = False,
-    ) -> Iterator[None]:
-        """Wrap a single operation with replay-boundary detection.
+    ) -> Iterator[ReplayStatus]:
+        """Wrap a single counter-backed operation with replay-boundary detection.
 
         The operation kind is inferred from its own checkpoint (when one
         exists). The one per-call-site input is `is_virtual`: a virtual child
@@ -538,7 +561,11 @@ class DurableContext(DurableContextProtocol):
         checkpoint at its id is rejected right after the identity check,
         before replay and update hooks run.
 
-        The boundary has these parts:
+        The yielded replay status is a snapshot for the operation body. The
+        counter status is shared by the context and must not be passed to an
+        explicit-ID operation.
+
+        The counter boundary has these parts:
 
         - Existence flip (before the op): if we are replaying and the next
           operation has no checkpoint at all, it is brand-new code, so flip to
@@ -612,12 +639,64 @@ class DurableContext(DurableContextProtocol):
         if was_replaying and (not next_exists or (next_is_step and not next_terminal)):
             self._set_replay_status_new()
         try:
-            yield
+            yield (ReplayStatus.REPLAY if self.is_replaying() else ReplayStatus.NEW)
         finally:
             if flip_after:
                 self._set_replay_status_new()
             elif self.is_replaying() and not self._next_operation_exists():
                 self._set_replay_status_new()
+
+    @staticmethod
+    def _explicit_replay_status(checkpoint: CheckpointedResult) -> ReplayStatus:
+        """Derive an explicit operation's replay status from its checkpoint.
+
+        A checkpoint proves that the operation ran in an earlier invocation.
+        A non-terminal step is the exception: its body is about to run again,
+        so its logs must count as new work.
+        """
+        operation = checkpoint.operation
+        if operation is None:
+            return ReplayStatus.NEW
+        is_step_reexecution = (
+            not checkpoint.is_terminal()
+            and operation.operation_type is OperationType.STEP
+        )
+        return ReplayStatus.NEW if is_step_reexecution else ReplayStatus.REPLAY
+
+    @contextmanager
+    def _replay_aware_explicit(
+        self,
+        operation_identifier: OperationIdentifier,
+        replay_status: ReplayStatus,
+        *,
+        is_virtual: bool,
+    ) -> Iterator[ReplayStatus]:
+        """Validate an explicit-ID operation and yield its replay status.
+
+        The caller derives `replay_status` from this operation's checkpoint.
+        The shared counter replay status is neither read nor changed.
+        """
+        checkpoint = self.state.get_checkpoint_result(
+            operation_identifier.operation_id, claim_end_hook=False
+        )
+        operation = checkpoint.operation
+        if operation is not None:
+            operation_identifier.validate_checkpoint(operation)
+            if is_virtual:
+                ChildOperationExecutor.validate_virtual_checkpoint(
+                    operation_identifier, operation
+                )
+
+            # The checkpoint belongs to this operation, even when a counter
+            # operation moved the shared status past the replay boundary.
+            if self.state.is_operation_updated_since_last_invocation(
+                operation.operation_id
+            ):
+                self.state.emit_operation_update_hook(operation)
+            else:
+                self.state.emit_operation_replay_hook(operation)
+
+        yield replay_status
 
     @contextmanager
     def _operation_replay_aware(
@@ -627,8 +706,8 @@ class DurableContext(DurableContextProtocol):
         *,
         operation_type: OperationType,
         is_virtual: bool = False,
-    ) -> Iterator[OperationIdentifier]:
-        """Allocate an operation and validate its replay identity before hooks."""
+    ) -> Iterator[_OperationReplayState]:
+        """Allocate a counter-backed operation and yield its replay state."""
         operation_identifier = OperationIdentifier(
             operation_id=self._create_step_id(),
             sub_type=sub_type,
@@ -636,8 +715,79 @@ class DurableContext(DurableContextProtocol):
             name=name,
             operation_type=operation_type,
         )
-        with self._replay_aware(operation_identifier, is_virtual=is_virtual):
-            yield operation_identifier
+        with self._replay_aware(
+            operation_identifier, is_virtual=is_virtual
+        ) as replay_status:
+            yield _OperationReplayState(operation_identifier, replay_status)
+
+    @contextmanager
+    def _operation_replay_aware_for_explicit_id(
+        self,
+        operation_id: str,
+        sub_type: str,
+        name: str | None = None,
+        *,
+        operation_type: OperationType,
+        is_virtual: bool = False,
+    ) -> Iterator[_OperationReplayState]:
+        """Allocate an operation under a caller-supplied logical id.
+
+        The id is hashed with the context's normal entity-ID hash. The context
+        counter is not advanced. Replay looks the operation up by this id.
+
+        Explicit ids do not follow the counter order. The counter look-ahead
+        that places the replay boundary is therefore disabled for this call.
+        The next counter operation places the boundary from its own checkpoint.
+        The operation's replay status comes from its own checkpoint and is
+        passed to the operation body. It never uses the shared counter status.
+        """
+        operation_identifier = OperationIdentifier(
+            operation_id=self._operation_id_namespace._create_id_for_explicit_id(
+                operation_id
+            ),
+            sub_type=sub_type,
+            parent_id=self._parent_id,
+            name=name,
+            operation_type=operation_type,
+        )
+        checkpoint = self.state.get_checkpoint_result(
+            operation_identifier.operation_id, claim_end_hook=False
+        )
+        replay_status = self._explicit_replay_status(checkpoint)
+        with self._replay_aware_explicit(
+            operation_identifier, replay_status, is_virtual=is_virtual
+        ) as operation_replay_status:
+            yield _OperationReplayState(operation_identifier, operation_replay_status)
+
+    @contextmanager
+    def _operation_replay_aware_for(
+        self,
+        operation_id: str | None,
+        sub_type: str,
+        name: str | None = None,
+        *,
+        operation_type: OperationType,
+        is_virtual: bool = False,
+    ) -> Iterator[_OperationReplayState]:
+        """Allocate a counter-backed or explicit-id operation."""
+        if operation_id is not None:
+            with self._operation_replay_aware_for_explicit_id(
+                operation_id,
+                sub_type,
+                name,
+                operation_type=operation_type,
+                is_virtual=is_virtual,
+            ) as replay_state:
+                yield replay_state
+            return
+
+        with self._operation_replay_aware(
+            sub_type,
+            name,
+            operation_type=operation_type,
+            is_virtual=is_virtual,
+        ) as replay_state:
+            yield replay_state
 
     # endregion replay status
 
@@ -661,12 +811,37 @@ class DurableContext(DurableContextProtocol):
         Return:
             Callback future. Use result() on this future to wait for the callback result.
         """
+        return self._create_callback_impl(name, config, None)
+
+    def _create_callback_with_explicit_id(
+        self,
+        operation_id: str,
+        name: str | None = None,
+        config: CallbackConfig | None = None,
+    ) -> Callback:
+        """Create a callback under a caller-supplied logical operation id.
+
+        The id is hashed with the context's normal entity-ID hash. The context
+        counter is not advanced.
+        """
+        return self._create_callback_impl(name, config, operation_id)
+
+    def _create_callback_impl(
+        self,
+        name: str | None,
+        config: CallbackConfig | None,
+        explicit_id: str | None,
+    ) -> Callback:
         if not config:
             config = CallbackConfig()
         sub_type = config.sub_type or OperationSubType.CALLBACK.value
-        with self._operation_replay_aware(
-            sub_type, name, operation_type=OperationType.CALLBACK
-        ) as operation_identifier:
+        with self._operation_replay_aware_for(
+            explicit_id,
+            sub_type,
+            name,
+            operation_type=OperationType.CALLBACK,
+        ) as replay_state:
+            operation_identifier = replay_state.operation_identifier
             executor: CallbackOperationExecutor = CallbackOperationExecutor(
                 state=self.state,
                 operation_identifier=operation_identifier,
@@ -698,13 +873,40 @@ class DurableContext(DurableContextProtocol):
         Returns:
             The result of the invoked function
         """
+        return self._invoke_impl(function_name, payload, name, config, None)
+
+    def _invoke_with_explicit_id(
+        self,
+        operation_id: str,
+        function_name: str,
+        payload: P,
+        name: str | None = None,
+        config: InvokeConfig[P, R] | None = None,
+    ) -> R:
+        """Invoke another Durable Function under a caller-supplied logical id.
+
+        The id is hashed with the context's normal entity-ID hash. The context
+        counter is not advanced.
+        """
+        return self._invoke_impl(function_name, payload, name, config, operation_id)
+
+    def _invoke_impl(
+        self,
+        function_name: str,
+        payload: P,
+        name: str | None,
+        config: InvokeConfig[P, R] | None,
+        explicit_id: str | None,
+    ) -> R:
         if not config:
             config = InvokeConfig[P, R]()
-        with self._operation_replay_aware(
+        with self._operation_replay_aware_for(
+            explicit_id,
             OperationSubType.CHAINED_INVOKE.value,
             name,
             operation_type=OperationType.CHAINED_INVOKE,
-        ) as operation_identifier:
+        ) as replay_state:
+            operation_identifier = replay_state.operation_identifier
             executor: InvokeOperationExecutor[R] = InvokeOperationExecutor(
                 function_name=function_name,
                 payload=payload,
@@ -723,18 +925,52 @@ class DurableContext(DurableContextProtocol):
     ) -> BatchResult[R]:
         """Execute a callable for each item in parallel."""
         map_name: str | None = self._resolve_step_name(name, func)
+        return self._map_impl(inputs, func, map_name, config, None)
 
+    def _map_with_explicit_id(
+        self,
+        operation_id: str,
+        inputs: Sequence[U],
+        func: Callable[[DurableContext, U, int, Sequence[U]], T],
+        name: str | None = None,
+        config: MapConfig | None = None,
+    ) -> BatchResult[R]:
+        """Execute a map under a caller-supplied logical container id.
+
+        Only the container takes the explicit id. Items keep their native
+        counter ids inside the container. The context counter is not advanced.
+        """
+        map_name: str | None = self._resolve_step_name(name, func)
+        return self._map_impl(inputs, func, map_name, config, operation_id)
+
+    def _map_impl(
+        self,
+        inputs: Sequence[U],
+        func: Callable[[DurableContext, U, int, Sequence[U]], T],
+        map_name: str | None,
+        config: MapConfig | None,
+        explicit_id: str | None,
+    ) -> BatchResult[R]:
         # Validate before the child context starts, so the error surfaces as
         # a bare ValidationError (matching wait and wait_for_condition) with
         # no STARTED/FAILED map operation in history.
         if config is not None:
             config.completion_config._validate_for_total(len(inputs))
 
-        with self._operation_replay_aware(
-            OperationSubType.MAP.value, map_name, operation_type=OperationType.CONTEXT
-        ) as operation_identifier:
+        with self._operation_replay_aware_for(
+            explicit_id,
+            OperationSubType.MAP.value,
+            map_name,
+            operation_type=OperationType.CONTEXT,
+        ) as replay_state:
+            operation_identifier = replay_state.operation_identifier
             operation_id = operation_identifier.operation_id
-            map_context = self.create_child_context(operation_id=operation_id)
+            map_context = self.create_child_context(
+                operation_id=operation_id,
+                replay_status=(
+                    replay_state.replay_status if explicit_id is not None else None
+                ),
+            )
 
             def map_in_child_context() -> BatchResult[R]:
                 # map_context is a child_context of the context upon which `.map`
@@ -765,6 +1001,9 @@ class DurableContext(DurableContextProtocol):
                         config.summary_generator if config else None,
                     ),
                 ),
+                replay_status=(
+                    replay_state.replay_status if explicit_id is not None else None
+                ),
             )
 
     def parallel(
@@ -779,12 +1018,49 @@ class DurableContext(DurableContextProtocol):
         # no STARTED/FAILED parallel operation in history.
         if config is not None:
             config.completion_config._validate_for_total(len(functions))
+        return self._parallel_impl(functions, name, config, None)
 
-        with self._operation_replay_aware(
-            OperationSubType.PARALLEL.value, name, operation_type=OperationType.CONTEXT
-        ) as operation_identifier:
+    def _parallel_with_explicit_id(
+        self,
+        operation_id: str,
+        functions: Sequence[Callable[[DurableContext], T] | ParallelBranch[T]],
+        name: str | None = None,
+        config: ParallelConfig | None = None,
+    ) -> BatchResult[T]:
+        """Execute parallel branches under a caller-supplied container id.
+
+        Only the container takes the explicit id. Branches keep their native
+        counter ids inside the container. The context counter is not advanced.
+        """
+        return self._parallel_impl(functions, name, config, operation_id)
+
+    def _parallel_impl(
+        self,
+        functions: Sequence[Callable[[DurableContext], T] | ParallelBranch[T]],
+        name: str | None,
+        config: ParallelConfig | None,
+        explicit_id: str | None,
+    ) -> BatchResult[T]:
+        # Validate before the child context starts, so the error surfaces as
+        # a bare ValidationError (matching wait and wait_for_condition) with
+        # no STARTED/FAILED parallel operation in history.
+        if config is not None:
+            config.completion_config._validate_for_total(len(functions))
+
+        with self._operation_replay_aware_for(
+            explicit_id,
+            OperationSubType.PARALLEL.value,
+            name,
+            operation_type=OperationType.CONTEXT,
+        ) as replay_state:
+            operation_identifier = replay_state.operation_identifier
             operation_id = operation_identifier.operation_id
-            parallel_context = self.create_child_context(operation_id=operation_id)
+            parallel_context = self.create_child_context(
+                operation_id=operation_id,
+                replay_status=(
+                    replay_state.replay_status if explicit_id is not None else None
+                ),
+            )
 
             def parallel_in_child_context() -> BatchResult[T]:
                 # parallel_context is a child_context of the context upon which `.map`
@@ -813,6 +1089,9 @@ class DurableContext(DurableContextProtocol):
                         "ParallelResult",
                         config.summary_generator if config else None,
                     ),
+                ),
+                replay_status=(
+                    replay_state.replay_status if explicit_id is not None else None
                 ),
             )
 
@@ -848,26 +1127,68 @@ class DurableContext(DurableContextProtocol):
         step_name: str | None,
         config: ChildConfig | None,
         sub_type: str,
+        explicit_id: str | None = None,
     ) -> T:
         """Run ``func`` in a child context that records ``sub_type``.
 
         ``run_in_child_context`` resolves the caller's ``config.sub_type``
         into ``sub_type``; ``wait_for_callback`` passes its own SDK subtype.
+        An explicit id puts that operation id on this child context.
         """
+        return self._run_in_child_context_impl(
+            func, step_name, config, sub_type, explicit_id
+        )
+
+    def _run_in_child_context_with_explicit_id(
+        self,
+        operation_id: str,
+        func: Callable[[DurableContext], T],
+        name: str | None = None,
+        config: ChildConfig | None = None,
+    ) -> T:
+        """Run a child context under a caller-supplied logical operation id.
+
+        The id is hashed with the context's normal entity-ID hash. The context
+        counter is not advanced.
+        """
+        step_name: str | None = self._resolve_step_name(name, func)
+        sub_type = (
+            config.sub_type if config else None
+        ) or OperationSubType.RUN_IN_CHILD_CONTEXT.value
+        return self._run_in_child_context_impl(
+            func, step_name, config, sub_type, operation_id
+        )
+
+    def _run_in_child_context_impl(
+        self,
+        func: Callable[[DurableContext], T],
+        step_name: str | None,
+        config: ChildConfig | None,
+        sub_type: str,
+        explicit_id: str | None,
+    ) -> T:
         is_virtual: bool = config.is_virtual if config else False
 
-        with self._operation_replay_aware(
+        with self._operation_replay_aware_for(
+            explicit_id,
             sub_type,
             step_name,
             operation_type=OperationType.CONTEXT,
             is_virtual=is_virtual,
-        ) as operation_identifier:
+        ) as replay_state:
+            operation_identifier = replay_state.operation_identifier
             operation_id = operation_identifier.operation_id
 
             def callable_with_child_context():
                 return func(
                     self.create_child_context(
-                        operation_id=operation_id, is_virtual=is_virtual
+                        operation_id=operation_id,
+                        is_virtual=is_virtual,
+                        replay_status=(
+                            replay_state.replay_status
+                            if explicit_id is not None
+                            else None
+                        ),
                     )
                 )
 
@@ -876,6 +1197,9 @@ class DurableContext(DurableContextProtocol):
                 state=self.state,
                 operation_identifier=operation_identifier,
                 config=config,
+                replay_status=(
+                    replay_state.replay_status if explicit_id is not None else None
+                ),
             )
 
     def step(
@@ -897,6 +1221,31 @@ class DurableContext(DurableContextProtocol):
         """
         step_name = self._resolve_step_name(name, func)
         logger.debug("Step name: %s", step_name)
+        return self._step_impl(func, step_name, config, None)
+
+    def _step_with_explicit_id(
+        self,
+        operation_id: str,
+        func: Callable[[StepContext], T],
+        name: str | None = None,
+        config: StepConfig | None = None,
+    ) -> T:
+        """Run a step under a caller-supplied logical operation id.
+
+        The id is hashed with the context's normal entity-ID hash. The context
+        counter is not advanced.
+        """
+        step_name = self._resolve_step_name(name, func)
+        logger.debug("Step name: %s", step_name)
+        return self._step_impl(func, step_name, config, operation_id)
+
+    def _step_impl(
+        self,
+        func: Callable[[StepContext], T],
+        step_name: str | None,
+        config: StepConfig | None,
+        explicit_id: str | None,
+    ) -> T:
         if not config:
             config = StepConfig()
         if not config._step_semantics_set:  # noqa: SLF001
@@ -907,15 +1256,20 @@ class DurableContext(DurableContextProtocol):
                 retry_strategy=getattr(self.state, "default_retry_strategy", None),
             )
         sub_type = config.sub_type or OperationSubType.STEP.value
-        with self._operation_replay_aware(
-            sub_type, step_name, operation_type=OperationType.STEP
-        ) as operation_identifier:
+        with self._operation_replay_aware_for(
+            explicit_id,
+            sub_type,
+            step_name,
+            operation_type=OperationType.STEP,
+        ) as replay_state:
+            operation_identifier = replay_state.operation_identifier
             executor: StepOperationExecutor[T] = StepOperationExecutor(
                 func=func,
                 config=config,
                 state=self.state,
                 operation_identifier=operation_identifier,
                 context_logger=self.logger,
+                replay_status=replay_state.replay_status,
             )
             return executor.process()
 
@@ -926,18 +1280,42 @@ class DurableContext(DurableContextProtocol):
             duration: Duration to wait
             name: Optional name for the wait step
         """
+        self._wait_impl(duration, name, None)
+
+    def _wait_with_explicit_id(
+        self,
+        operation_id: str,
+        duration: Duration,
+        name: str | None = None,
+    ) -> None:
+        """Wait under a caller-supplied logical operation id.
+
+        The id is hashed with the context's normal entity-ID hash. The context
+        counter is not advanced.
+        """
+        self._wait_impl(duration, name, operation_id)
+
+    def _wait_impl(
+        self,
+        duration: Duration,
+        name: str | None,
+        explicit_id: str | None,
+    ) -> None:
         seconds = duration.to_seconds()
         if seconds < 1:
             msg = "duration must be at least 1 second"
             raise ValidationError(msg)
-        with self._operation_replay_aware(
-            OperationSubType.WAIT.value, name, operation_type=OperationType.WAIT
-        ) as operation_identifier:
+        with self._operation_replay_aware_for(
+            explicit_id,
+            OperationSubType.WAIT.value,
+            name,
+            operation_type=OperationType.WAIT,
+        ) as replay_state:
             wait_seconds = duration.seconds
             executor: WaitOperationExecutor = WaitOperationExecutor(
                 seconds=wait_seconds,
                 state=self.state,
-                operation_identifier=operation_identifier,
+                operation_identifier=replay_state.operation_identifier,
             )
             executor.process()
 
@@ -949,7 +1327,32 @@ class DurableContext(DurableContextProtocol):
     ) -> Any:
         step_name: str | None = self._resolve_step_name(name, submitter)
         logger.debug("wait_for_callback name: %s", step_name)
+        return self._wait_for_callback_impl(submitter, step_name, config, None)
 
+    def _wait_for_callback_with_explicit_id(
+        self,
+        operation_id: str,
+        submitter: Callable[[str, WaitForCallbackContext], None],
+        name: str | None = None,
+        config: WaitForCallbackConfig | None = None,
+    ) -> Any:
+        """Run wait-for-callback under a caller-supplied logical operation id.
+
+        The explicit id goes on the native ``WaitForCallback`` child context.
+        The callback operation and the submitter step keep their native ids
+        inside it. The context counter is not advanced.
+        """
+        step_name: str | None = self._resolve_step_name(name, submitter)
+        logger.debug("wait_for_callback name: %s", step_name)
+        return self._wait_for_callback_impl(submitter, step_name, config, operation_id)
+
+    def _wait_for_callback_impl(
+        self,
+        submitter: Callable[[str, WaitForCallbackContext], None],
+        step_name: str | None,
+        config: WaitForCallbackConfig | None,
+        explicit_id: str | None,
+    ) -> Any:
         def wait_in_child_context(context: DurableContext):
             return wait_for_callback_handler(context, submitter, step_name, config)
 
@@ -957,26 +1360,41 @@ class DurableContext(DurableContextProtocol):
         # inner failure on __cause__; translate to callback-typed errors here, at
         # the call site, so it re-fires identically on replay.
         try:
+            if explicit_id is None:
+                return self._run_in_child_context(
+                    wait_in_child_context,
+                    step_name,
+                    None,
+                    OperationSubType.WAIT_FOR_CALLBACK.value,
+                )
             return self._run_in_child_context(
                 wait_in_child_context,
                 step_name,
                 None,
                 OperationSubType.WAIT_FOR_CALLBACK.value,
+                explicit_id,
             )
         except ChildContextError as e:
-            inner: BaseException | None = e.__cause__
-            # Callback failures (external/timeout/base) pass through.
-            if isinstance(inner, CallbackError):
-                raise inner
-            # A failed submitter step surfaces as CallbackSubmitterError, keeping
-            # the step's data/stack_trace (the StepError stays as its cause).
-            if isinstance(inner, StepError):
-                raise CallbackSubmitterError(
-                    inner.message or "Callback submitter failed",
-                    data=inner.data,
-                    stack_trace=inner.stack_trace,
-                ) from inner
-            raise
+            self._raise_callback_error(e)
+
+    @staticmethod
+    def _raise_callback_error(error: ChildContextError) -> NoReturn:
+        """Translate a failed callback child context to its callback error.
+
+        The child context records the inner failure on ``__cause__``. Callback
+        failures pass through. A failed submitter step becomes
+        ``CallbackSubmitterError``. Any other failure re-raises the child error.
+        """
+        inner: BaseException | None = error.__cause__
+        if isinstance(inner, CallbackError):
+            raise inner
+        if isinstance(inner, StepError):
+            raise CallbackSubmitterError(
+                inner.message or "Callback submitter failed",
+                data=inner.data,
+                stack_trace=inner.stack_trace,
+            ) from inner
+        raise error
 
     def wait_for_condition(
         self,
@@ -994,6 +1412,29 @@ class DurableContext(DurableContextProtocol):
         Returns:
             The final state when condition is met.
         """
+        return self._wait_for_condition_impl(check, config, name, None)
+
+    def _wait_for_condition_with_explicit_id(
+        self,
+        operation_id: str,
+        check: Callable[[T, WaitForConditionCheckContext], T],
+        config: WaitForConditionConfig[T],
+        name: str | None = None,
+    ) -> T:
+        """Wait for a condition under a caller-supplied logical operation id.
+
+        The id is hashed with the context's normal entity-ID hash. The context
+        counter is not advanced.
+        """
+        return self._wait_for_condition_impl(check, config, name, operation_id)
+
+    def _wait_for_condition_impl(
+        self,
+        check: Callable[[T, WaitForConditionCheckContext], T],
+        config: WaitForConditionConfig[T],
+        name: str | None,
+        explicit_id: str | None,
+    ) -> T:
         if check is None:
             msg = "`check` is required for wait_for_condition"
             raise ValidationError(msg)
@@ -1001,11 +1442,13 @@ class DurableContext(DurableContextProtocol):
             msg = "`config` is required for wait_for_condition"
             raise ValidationError(msg)
 
-        with self._operation_replay_aware(
+        with self._operation_replay_aware_for(
+            explicit_id,
             OperationSubType.WAIT_FOR_CONDITION.value,
             name,
             operation_type=OperationType.STEP,
-        ) as operation_identifier:
+        ) as replay_state:
+            operation_identifier = replay_state.operation_identifier
             executor: WaitForConditionOperationExecutor[T] = (
                 WaitForConditionOperationExecutor(
                     check=check,
@@ -1013,6 +1456,7 @@ class DurableContext(DurableContextProtocol):
                     state=self.state,
                     operation_identifier=operation_identifier,
                     context_logger=self.logger,
+                    replay_status=replay_state.replay_status,
                 )
             )
             return executor.process()

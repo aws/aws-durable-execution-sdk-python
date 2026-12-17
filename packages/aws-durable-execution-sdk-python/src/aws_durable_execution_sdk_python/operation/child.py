@@ -26,6 +26,7 @@ from aws_durable_execution_sdk_python.operation.base import (
     OperationExecutor,
 )
 from aws_durable_execution_sdk_python.serdes import deserialize, serialize
+from aws_durable_execution_sdk_python.state import ReplayStatus
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -70,6 +71,25 @@ class ChildOperationExecutor(OperationExecutor[T]):
         self.operation_identifier = operation_identifier
         self.config = config
         self.is_virtual: bool = config.is_virtual
+
+    def process_with_replay_status(self, replay_status: ReplayStatus | None) -> T:
+        """Process the child with the replay status of this operation.
+
+        The status is passed into the execution path as an argument. It is not
+        stored on the executor, so concurrent operations cannot share it.
+        """
+        return self._process(
+            lambda checkpointed_result: self.execute(checkpointed_result, replay_status)
+        )
+
+    @staticmethod
+    def _is_replayed(
+        checkpointed_result: CheckpointedResult,
+        replay_status: ReplayStatus | None,
+    ) -> bool:
+        if replay_status is not None:
+            return replay_status is ReplayStatus.REPLAY
+        return checkpointed_result.is_existent()
 
     @staticmethod
     def validate_virtual_checkpoint(
@@ -175,11 +195,17 @@ class ChildOperationExecutor(OperationExecutor[T]):
             durable_execution_arn=self.state.durable_execution_arn,
         )
 
-    def execute(self, checkpointed_result: CheckpointedResult) -> T:
+    def execute(
+        self,
+        checkpointed_result: CheckpointedResult,
+        replay_status: ReplayStatus | None = None,
+    ) -> T:
         """Execute child context function with error handling and large payload support.
 
         Args:
             checkpointed_result: The checkpoint data containing operation state
+            replay_status: The replay status of this operation, derived from
+                its own checkpoint. Only explicit-ID operations pass it.
 
         Returns:
             The result of executing the child context function
@@ -229,7 +255,7 @@ class ChildOperationExecutor(OperationExecutor[T]):
                 self.state.emit_child_context_end_hook(
                     self.operation_identifier,
                     OperationStatus.SUCCEEDED,
-                    is_replayed=checkpointed_result.is_existent(),
+                    is_replayed=self._is_replayed(checkpointed_result, replay_status),
                 )
                 # Virtual contexts never checkpoint and re-execute on replay.
                 return return_value
@@ -325,7 +351,7 @@ class ChildOperationExecutor(OperationExecutor[T]):
                     self.operation_identifier,
                     OperationStatus.FAILED,
                     error=error_object,
-                    is_replayed=checkpointed_result.is_existent(),
+                    is_replayed=self._is_replayed(checkpointed_result, replay_status),
                 )
 
             # Reconstruct from the checkpointed error (same path as replay) so
@@ -338,6 +364,7 @@ def child_handler(
     state: ExecutionState,
     operation_identifier: OperationIdentifier,
     config: ChildConfig | None,
+    replay_status: ReplayStatus | None = None,
 ) -> T:
     """Run a function in a child context.
 
@@ -350,6 +377,8 @@ def child_handler(
         config: The child configuration (optional). When `config.is_virtual`
             is True, the child context does not checkpoint (START, SUCCEED, FAIL)
                         for itself.
+        replay_status: The replay status of this operation, derived from its
+            own checkpoint.
 
     Returns:
         The result of executing the child context.
@@ -363,4 +392,6 @@ def child_handler(
         operation_identifier,
         config or ChildConfig(),
     )
+    if replay_status is not None:
+        return executor.process_with_replay_status(replay_status)
     return executor.process()

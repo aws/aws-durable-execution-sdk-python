@@ -502,6 +502,7 @@ def test_step_basic(mock_executor_class):
         config=ANY,  # StepConfig() is created in context.step()
         func=mock_callable,
         context_logger=ANY,
+        replay_status=ReplayStatus.NEW,
     )
     mock_executor.process.assert_called_once()
 
@@ -547,6 +548,7 @@ def test_step_with_name_and_config(mock_executor_class):
         config=config,
         func=mock_callable,
         context_logger=ANY,
+        replay_status=ReplayStatus.NEW,
     )
     mock_executor.process.assert_called_once()
 
@@ -705,6 +707,7 @@ def test_step_with_parent_id(mock_executor_class):
         config=ANY,
         func=mock_callable,
         context_logger=ANY,
+        replay_status=ReplayStatus.NEW,
     )
     mock_executor.process.assert_called_once()
 
@@ -820,11 +823,11 @@ def test_operation_replay_aware_looks_up_allocated_operation_id():
         OperationSubType.STEP,
         "current-step",
         operation_type=OperationType.STEP,
-    ) as operation_identifier:
+    ) as replay_state:
         assert context._step_counter.get_current() == 1  # noqa: SLF001
 
     mock_state.get_checkpoint_result.assert_called_once_with(
-        operation_identifier.operation_id, claim_end_hook=False
+        replay_state.operation_identifier.operation_id, claim_end_hook=False
     )
 
 
@@ -863,6 +866,7 @@ def test_step_with_original_name(mock_executor_class):
         config=ANY,
         func=mock_callable,
         context_logger=ANY,
+        replay_status=ReplayStatus.NEW,
     )
     mock_executor.process.assert_called_once()
 
@@ -3502,6 +3506,179 @@ def test_replay_aware_updated_callback_with_following_op_stays_replaying():
         assert ctx.is_replaying() is True
 
     assert captured == [("end", callback_id, False, OperationStatus.SUCCEEDED)]
+
+
+def test_new_explicit_operation_does_not_change_shared_replay_status() -> None:
+    ctx = DurableContext(
+        state=_replay_state({}),
+        execution_context=ExecutionContext(durable_execution_arn="arn"),
+        replay_status=ReplayStatus.REPLAY,
+    )
+
+    with ctx._operation_replay_aware_for_explicit_id(  # noqa: SLF001
+        "new-explicit",
+        OperationSubType.STEP,
+        "step",
+        operation_type=OperationType.STEP,
+    ) as replay_state:
+        assert replay_state.replay_status is ReplayStatus.NEW
+
+    assert ctx.is_replaying() is True
+
+
+def test_explicit_replay_status_comes_from_own_checkpoint() -> None:
+    operation_id = hashlib.blake2b(b"checkpointed-explicit").hexdigest()[:64]
+    operation = Operation(
+        operation_id=operation_id,
+        operation_type=OperationType.STEP,
+        status=OperationStatus.SUCCEEDED,
+        sub_type=OperationSubType.STEP,
+        name="step",
+    )
+    ctx = DurableContext(
+        state=_replay_state({operation_id: operation}),
+        execution_context=ExecutionContext(durable_execution_arn="arn"),
+        replay_status=ReplayStatus.NEW,
+    )
+
+    with ctx._operation_replay_aware_for_explicit_id(  # noqa: SLF001
+        "checkpointed-explicit",
+        OperationSubType.STEP,
+        "step",
+        operation_type=OperationType.STEP,
+    ) as replay_state:
+        assert replay_state.replay_status is ReplayStatus.REPLAY
+
+    assert ctx.is_replaying() is False
+
+
+@pytest.mark.parametrize("updated", [False, True])
+def test_explicit_replay_hook_uses_own_checkpoint_when_shared_status_is_new(
+    updated: bool,
+) -> None:
+    operation_id = hashlib.blake2b(b"checkpointed-wait").hexdigest()[:64]
+    operation = Operation(
+        operation_id=operation_id,
+        operation_type=OperationType.WAIT,
+        status=OperationStatus.STARTED,
+        sub_type=OperationSubType.WAIT,
+        name="wait",
+    )
+    state = _replay_state({operation_id: operation})
+    if updated:
+        state._updated_operation_ids.add(operation_id)  # noqa: SLF001
+    ctx = DurableContext(
+        state=state,
+        execution_context=ExecutionContext(durable_execution_arn="arn"),
+        replay_status=ReplayStatus.NEW,
+    )
+
+    with (
+        patch.object(state, "emit_operation_replay_hook") as replay_hook,
+        patch.object(state, "emit_operation_update_hook") as update_hook,
+        ctx._operation_replay_aware_for_explicit_id(  # noqa: SLF001
+            "checkpointed-wait",
+            OperationSubType.WAIT,
+            "wait",
+            operation_type=OperationType.WAIT,
+        ),
+    ):
+        pass
+
+    if updated:
+        update_hook.assert_called_once_with(operation)
+        replay_hook.assert_not_called()
+    else:
+        replay_hook.assert_called_once_with(operation)
+        update_hook.assert_not_called()
+
+
+def test_explicit_and_normal_replay_status_are_independent_across_threads() -> None:
+    """Concurrent explicit and normal calls keep their own replay status.
+
+    The explicit call enters first and stays open. The normal call reads its
+    status while the explicit context is still open, so a shared-field
+    implementation would leak the explicit NEW value into the normal call.
+    """
+    normal_id = hashlib.blake2b(b"1").hexdigest()[:64]
+    normal_operation = Operation(
+        operation_id=normal_id,
+        operation_type=OperationType.CONTEXT,
+        status=OperationStatus.SUCCEEDED,
+        sub_type=OperationSubType.RUN_IN_CHILD_CONTEXT,
+        name="normal",
+    )
+    ctx = DurableContext(
+        state=_replay_state({normal_id: normal_operation}),
+        execution_context=ExecutionContext(durable_execution_arn="arn"),
+        replay_status=ReplayStatus.REPLAY,
+    )
+    explicit_entered = threading.Event()
+    normal_observed = threading.Event()
+    observed: dict[str, ReplayStatus] = {}
+
+    def run_normal() -> None:
+        if not explicit_entered.wait(timeout=5):
+            msg = "explicit operation did not start"
+            raise TimeoutError(msg)
+        with ctx._operation_replay_aware_for(  # noqa: SLF001
+            None,
+            OperationSubType.RUN_IN_CHILD_CONTEXT,
+            "normal",
+            operation_type=OperationType.CONTEXT,
+        ) as replay_state:
+            observed["normal"] = replay_state.replay_status
+        normal_observed.set()
+
+    def run_explicit() -> None:
+        with ctx._operation_replay_aware_for_explicit_id(  # noqa: SLF001
+            "new-explicit",
+            OperationSubType.RUN_IN_CHILD_CONTEXT,
+            "explicit",
+            operation_type=OperationType.CONTEXT,
+        ) as replay_state:
+            observed["explicit"] = replay_state.replay_status
+            explicit_entered.set()
+            if not normal_observed.wait(timeout=5):
+                msg = "normal operation did not finish"
+                raise TimeoutError(msg)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        normal = pool.submit(run_normal)
+        explicit = pool.submit(run_explicit)
+        normal.result(timeout=5)
+        explicit.result(timeout=5)
+
+    assert observed == {
+        "normal": ReplayStatus.REPLAY,
+        "explicit": ReplayStatus.NEW,
+    }
+
+
+def test_explicit_virtual_child_checkpoint_is_rejected_before_replay_hooks() -> None:
+    ctx = DurableContext(
+        state=_replay_state({}),
+        execution_context=ExecutionContext(durable_execution_arn="arn"),
+        replay_status=ReplayStatus.REPLAY,
+    )
+    operation_id = hashlib.blake2b(b"virtual-child").hexdigest()[:64]
+    ctx.state._operations[operation_id] = Operation(  # noqa: SLF001
+        operation_id=operation_id,
+        operation_type=OperationType.CONTEXT,
+        status=OperationStatus.SUCCEEDED,
+        sub_type=OperationSubType.RUN_IN_CHILD_CONTEXT,
+        name="child",
+    )
+
+    with pytest.raises(
+        NonDeterministicExecutionError, match="current child context is virtual"
+    ):
+        ctx._run_in_child_context_with_explicit_id(  # noqa: SLF001
+            "virtual-child",
+            lambda _child_context: None,
+            name="child",
+            config=ChildConfig(is_virtual=True),
+        )
 
 
 # endregion per-context replay status

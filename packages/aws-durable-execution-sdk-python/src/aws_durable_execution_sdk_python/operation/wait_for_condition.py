@@ -20,6 +20,7 @@ from aws_durable_execution_sdk_python.operation.base import (
     OperationExecutor,
 )
 from aws_durable_execution_sdk_python.serdes import deserialize, serialize
+from aws_durable_execution_sdk_python.state import ReplayStatus
 from aws_durable_execution_sdk_python.suspend import (
     suspend_with_optional_resume_delay,
     suspend_with_optional_resume_timestamp,
@@ -60,6 +61,7 @@ class WaitForConditionOperationExecutor(OperationExecutor[T]):
         state: ExecutionState,
         operation_identifier: OperationIdentifier,
         context_logger: Logger,
+        replay_status: ReplayStatus | None = None,
     ):
         """Initialize the wait_for_condition executor.
 
@@ -69,12 +71,20 @@ class WaitForConditionOperationExecutor(OperationExecutor[T]):
             state: The execution state
             operation_identifier: The operation identifier
             context_logger: Logger for the operation context
+            replay_status: The replay status of this operation, derived from
+                its own checkpoint. The logger uses it to suppress replay logs.
         """
         self.check = check
         self.config = config
         self.state = state
         self.operation_identifier = operation_identifier
-        self.context_logger = context_logger
+        self.context_logger = (
+            context_logger.with_is_replaying(
+                lambda: replay_status is ReplayStatus.REPLAY
+            )
+            if replay_status is not None
+            else context_logger
+        )
 
     def _serialize(self, value: T) -> str:
         """Serialize a value with this operation's serdes and identifiers."""
