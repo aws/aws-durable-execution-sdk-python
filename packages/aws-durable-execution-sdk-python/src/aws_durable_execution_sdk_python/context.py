@@ -89,7 +89,10 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Sequence
 
     from aws_durable_execution_sdk_python.concurrency.models import BatchResult
-    from aws_durable_execution_sdk_python.lambda_service import ErrorObject
+    from aws_durable_execution_sdk_python.lambda_service import (
+        ErrorObject,
+        Operation,
+    )
     from aws_durable_execution_sdk_python.state import CheckpointedResult
     from aws_durable_execution_sdk_python.types import LambdaContext
     from aws_durable_execution_sdk_python.waits import WaitForConditionConfig
@@ -349,6 +352,7 @@ class DurableContext(DurableContextProtocol):
         logger: Logger | None = None,
         step_id_prefix: str | None = None,
         replay_status: ReplayStatus = ReplayStatus.NEW,
+        operation_local_hooks: bool = False,
     ) -> None:
         self.state: ExecutionState = state
         self.execution_context: ExecutionContext = execution_context
@@ -374,6 +378,7 @@ class DurableContext(DurableContextProtocol):
         # guards refinement when branches share a context reference.
         self._replay_status: ReplayStatus = replay_status
         self._replay_status_lock: Lock = Lock()
+        self._operation_local_hooks: bool = operation_local_hooks
 
         log_info = LogInfo(
             execution_state=state,
@@ -427,6 +432,7 @@ class DurableContext(DurableContextProtocol):
         *,
         is_virtual: bool = False,
         replay_status: ReplayStatus | None = None,
+        operation_local_hooks: bool | None = None,
     ) -> DurableContext:
         """Create a child context for the given operation.
 
@@ -468,6 +474,11 @@ class DurableContext(DurableContextProtocol):
                 replay_status
                 if replay_status is not None
                 else (ReplayStatus.REPLAY if self.is_replaying() else ReplayStatus.NEW)
+            ),
+            operation_local_hooks=(
+                self._operation_local_hooks
+                if operation_local_hooks is None
+                else operation_local_hooks
             ),
             logger=self.logger.with_log_info(
                 LogInfo(
@@ -546,6 +557,39 @@ class DurableContext(DurableContextProtocol):
         """True if a checkpoint exists for this context's next operation."""
         return self._peek_next_checkpoint().is_existent()
 
+    def _dispatch_checkpoint_hooks(
+        self,
+        checkpoint: CheckpointedResult,
+        operation_identifier: OperationIdentifier | None,
+        *,
+        is_virtual: bool,
+    ) -> Operation | None:
+        """Validate a checkpoint and dispatch its update or replay hook.
+
+        An operation that already has a checkpoint was observed in a prior
+        invocation even when the enclosing context (such as an explicit-ID
+        virtual child) started with ReplayStatus.NEW. State owns hook
+        deduplication, while each operation decides replay/update from its own
+        checkpoint.
+        """
+        operation = checkpoint.operation
+        if operation is None:
+            return None
+        if operation_identifier is not None:
+            operation_identifier.validate_checkpoint(operation)
+            if is_virtual:
+                ChildOperationExecutor.validate_virtual_checkpoint(
+                    operation_identifier, operation
+                )
+
+        if self.state.is_operation_updated_since_last_invocation(
+            operation.operation_id
+        ):
+            self.state.emit_operation_update_hook(operation)
+        else:
+            self.state.emit_operation_replay_hook(operation)
+        return operation
+
     @contextmanager
     def _replay_aware(
         self,
@@ -556,10 +600,13 @@ class DurableContext(DurableContextProtocol):
         """Wrap a single counter-backed operation with replay-boundary detection.
 
         The operation kind is inferred from its own checkpoint (when one
-        exists). The one per-call-site input is `is_virtual`: a virtual child
-        context never checkpoints itself, so with `is_virtual=True` any
-        checkpoint at its id is rejected right after the identity check,
-        before replay and update hooks run.
+        exists). Checkpoint validation and replay/update hook dispatch come from
+        the operation's own checkpoint, even if the enclosing context is in
+        ReplayStatus.NEW (for example inside an explicit-ID virtual child).
+        The one per-call-site input is `is_virtual`: a virtual child context
+        never checkpoints itself, so with `is_virtual=True` any checkpoint at
+        its id is rejected right after the identity check, before replay and
+        update hooks run.
 
         The yielded replay status is a snapshot for the operation body. The
         counter status is shared by the context and must not be passed to an
@@ -579,12 +626,15 @@ class DurableContext(DurableContextProtocol):
           yet, we have reached the replay boundary.
         """
         was_replaying: bool = self.is_replaying()
-        # Only look up a checkpoint when replaying. Operation call sites pass
-        # their atomically allocated identifier so concurrent callers inspect
-        # the checkpoint for their own ID rather than peeking at shared state.
-        # Both reads inspect: neither consumes the result, so neither takes
-        # the plugin end hook a checkpoint response may have recorded for the
-        # operation. The operation's own read, which consumes the result, does.
+        # Look up the operation's own checkpoint regardless of whether the
+        # enclosing context is replaying (for example, inside an explicit-ID
+        # virtual child that started with ReplayStatus.NEW). Operation call
+        # sites pass their atomically allocated identifier so concurrent callers
+        # inspect the checkpoint for their own ID rather than peeking at shared
+        # state. Both reads inspect: neither consumes the result, so neither
+        # takes the plugin end hook a checkpoint response may have recorded for
+        # the operation. The operation's own read, which consumes the result,
+        # does.
         next_checkpoint: CheckpointedResult | None = (
             (
                 self.state.get_checkpoint_result(
@@ -593,32 +643,19 @@ class DurableContext(DurableContextProtocol):
                 if operation_identifier is not None
                 else self._peek_next_checkpoint()
             )
-            if was_replaying
+            if (was_replaying or self._operation_local_hooks)
             else None
         )
         next_operation = (
-            next_checkpoint.operation if next_checkpoint is not None else None
+            self._dispatch_checkpoint_hooks(
+                next_checkpoint,
+                operation_identifier,
+                is_virtual=is_virtual,
+            )
+            if next_checkpoint is not None
+            else None
         )
         next_exists: bool = next_operation is not None
-        if was_replaying and next_operation is not None:
-            if operation_identifier is not None:
-                operation_identifier.validate_checkpoint(next_operation)
-                if is_virtual:
-                    ChildOperationExecutor.validate_virtual_checkpoint(
-                        operation_identifier, next_operation
-                    )
-
-            # While replaying, an operation that already has a checkpoint was
-            # observed in a prior invocation. If the backend says the operation
-            # changed since the last invocation, notify plugins as an update rather
-            # than replayed history; otherwise notify as replayed history. State
-            # owns the dedup; the context owns the "only while replaying" gate.
-            if self.state.is_operation_updated_since_last_invocation(
-                next_operation.operation_id
-            ):
-                self.state.emit_operation_update_hook(next_operation)
-            else:
-                self.state.emit_operation_replay_hook(next_operation)
 
         next_terminal: bool = (
             next_checkpoint.is_terminal() if next_checkpoint is not None else False
@@ -679,22 +716,11 @@ class DurableContext(DurableContextProtocol):
         checkpoint = self.state.get_checkpoint_result(
             operation_identifier.operation_id, claim_end_hook=False
         )
-        operation = checkpoint.operation
-        if operation is not None:
-            operation_identifier.validate_checkpoint(operation)
-            if is_virtual:
-                ChildOperationExecutor.validate_virtual_checkpoint(
-                    operation_identifier, operation
-                )
-
-            # The checkpoint belongs to this operation, even when a counter
-            # operation moved the shared status past the replay boundary.
-            if self.state.is_operation_updated_since_last_invocation(
-                operation.operation_id
-            ):
-                self.state.emit_operation_update_hook(operation)
-            else:
-                self.state.emit_operation_replay_hook(operation)
+        self._dispatch_checkpoint_hooks(
+            checkpoint,
+            operation_identifier,
+            is_virtual=is_virtual,
+        )
 
         yield replay_status
 
@@ -1188,6 +1214,10 @@ class DurableContext(DurableContextProtocol):
                             replay_state.replay_status
                             if explicit_id is not None
                             else None
+                        ),
+                        operation_local_hooks=(
+                            self._operation_local_hooks
+                            or (explicit_id is not None and is_virtual)
                         ),
                     )
                 )
