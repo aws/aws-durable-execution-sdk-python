@@ -102,6 +102,9 @@ from aws_durable_execution_sdk_python_otel.log_filter import (
 )
 from aws_durable_execution_sdk_python_otel.provider import create_tracer_provider
 from aws_durable_execution_sdk_python_otel.propagation import propagation_metadata
+from aws_durable_execution_sdk_python_otel.terminal_step_replay import (
+    preexisting_terminal_step_ids,
+)
 from aws_durable_execution_sdk_python_otel.timestamps import to_otel_timestamp
 
 
@@ -198,6 +201,9 @@ class ExecutionOtelPlugin(DurableInstrumentationPlugin):
         # Operations whose span was already exported this invocation, so a
         # repeated on_operation_end does not export it twice.
         self._ended_operation_ids: set[str] = set()
+        # STEP operations already terminal in invocation input/history; do not
+        # reconstruct their span if encountered again via UpdatedOperationIds.
+        self._preexisting_terminal_step_ids: frozenset[str] = frozenset()
         # Tokens returned by context.attach(), keyed by the span registry key,
         # paired with the thread that attached them. Every attach the plugin
         # owns is released through _detach_context so the plugin never leaves a
@@ -570,6 +576,9 @@ class ExecutionOtelPlugin(DurableInstrumentationPlugin):
             self._tracing_enabled = False
             return
         self._execution_start_time = info.execution_start_time
+        self._preexisting_terminal_step_ids = preexisting_terminal_step_ids(
+            info.operations
+        )
         self._extracted_context = _ensure_extracted_context(
             self._context_extractor(info)
         )
@@ -861,7 +870,9 @@ class ExecutionOtelPlugin(DurableInstrumentationPlugin):
         # ReplayChildren and virtual child contexts intentionally re-execute
         # without creating a new terminal checkpoint. Their end callback is
         # replay-only and must not re-export the deterministic logical span.
-        if info.is_replayed:
+        # Similarly, a STEP already terminal on invocation entry represents
+        # cached history re-encountered via UpdatedOperationIds, not new work.
+        if info.is_replayed or info.operation_id in self._preexisting_terminal_step_ids:
             return
         # Export the span only on the first end for this operation.
         with self._lock:
