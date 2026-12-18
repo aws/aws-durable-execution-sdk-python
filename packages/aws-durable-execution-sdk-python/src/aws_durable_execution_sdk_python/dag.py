@@ -12,7 +12,7 @@ import re
 from collections import deque
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import TYPE_CHECKING, Any, Generic, NoReturn, TypeVar
+from typing import TYPE_CHECKING, Any, Generic, NoReturn, TypeVar, cast
 
 from aws_durable_execution_sdk_python.config import (
     CompletionConfig,
@@ -153,10 +153,7 @@ class Deps:
 
         A missing or unsuccessful dependency raises ``KeyError``.
         """
-        try:
-            return self._values[handle]
-        except KeyError:
-            raise KeyError(handle) from None
+        return self._values[handle]
 
 
 class DagContext:
@@ -183,7 +180,11 @@ class DagContext:
         self._handles: list[TaskHandle[Any]] = []
         self._handle_set: set[TaskHandle[Any]] = set()
         self._names: set[str] = set()
-        self._logical_dag_id: str = context._logical_operation_id or ""  # noqa: SLF001
+        # The DAG runs as a child context, which always carries its logical id.
+        self._logical_dag_id: str = cast(
+            str,
+            context._logical_operation_id,  # noqa: SLF001
+        )
 
     def _require_open(self) -> None:
         if self._closed:
