@@ -1,0 +1,367 @@
+"""Tests for the internal T2 DAG registration path."""
+
+from __future__ import annotations
+
+import hashlib
+from typing import Any
+from unittest.mock import Mock
+
+import pytest
+
+import aws_durable_execution_sdk_python as sdk
+from aws_durable_execution_sdk_python.config import Duration
+from aws_durable_execution_sdk_python.context import DurableContext, ExecutionContext
+from aws_durable_execution_sdk_python.dag import (
+    DagConfig,
+    DagContext,
+    Deps,
+    TaskHandle,
+    TriggerRule,
+    dag,
+)
+from aws_durable_execution_sdk_python.exceptions import (
+    ChildContextError,
+    ContextUsageError,
+    DagCycleError,
+    DagDuplicateTaskError,
+    DagForeignDependencyError,
+    DagInvalidTaskNameError,
+    DagRegistrationClosedError,
+    DurableOperationError,
+    ValidationError,
+)
+from aws_durable_execution_sdk_python.execution import durable_execution
+from aws_durable_execution_sdk_python.lambda_service import (
+    ErrorObject,
+    InvocationStatus,
+    OperationSubType,
+    OperationType,
+)
+from aws_durable_execution_sdk_python_testing.runner import (
+    DurableFunctionTestRunner,
+)
+
+
+def _hashed(logical_id: str) -> str:
+    return hashlib.blake2b(logical_id.encode()).hexdigest()[:64]
+
+
+def _run(handler: Any) -> Any:
+    with DurableFunctionTestRunner(handler=durable_execution(handler)) as runner:
+        return runner.run(input="{}")
+
+
+def _foreign_handle() -> TaskHandle[Any]:
+    return TaskHandle(
+        name="foreign",
+        task_id="foreign",
+        logical_id="foreign",
+        dag=None,  # type: ignore[arg-type]
+    )
+
+
+def _invalid_name_registration(d: DagContext) -> None:
+    d.step(lambda _deps, _ctx: 1, name="bad-name")
+
+
+def _duplicate_name_registration(d: DagContext) -> None:
+    d.step(lambda _deps, _ctx: 1, name="same")
+    d.step(lambda _deps, _ctx: 2, name="same")
+
+
+def _foreign_dependency_registration(d: DagContext) -> None:
+    d.step(lambda _deps, _ctx: 1, name="task", deps=[_foreign_handle()])
+
+
+def _cycle_registration(d: DagContext) -> None:
+    a = d.step(lambda _deps, _ctx: 1, name="a")
+    b = d.step(lambda _deps, _ctx: 2, name="b", deps=[a])
+    a.after(b)
+
+
+@pytest.mark.parametrize(
+    ("register", "error_type"),
+    [
+        (_invalid_name_registration, DagInvalidTaskNameError),
+        (_duplicate_name_registration, DagDuplicateTaskError),
+        (_foreign_dependency_registration, DagForeignDependencyError),
+        (_cycle_registration, DagCycleError),
+    ],
+)
+def test_registration_error_fails_dag_without_task_events(
+    register: Any,
+    error_type: type[DurableOperationError],
+) -> None:
+    def handler(_event: Any, context: Any) -> None:
+        dag(context, register, name="test_dag")
+
+    result = _run(handler)
+
+    assert result.status is InvocationStatus.FAILED
+    assert len(result.operations) == 1
+    dag_operation = result.operations[0]
+    assert dag_operation.operation_type is OperationType.CONTEXT
+    assert dag_operation.sub_type == OperationSubType.DAG
+    assert dag_operation.child_operations == []
+    assert dag_operation.error is not None
+    rebuilt = dag_operation.error.to_durable_operation_error()
+    assert type(rebuilt) is error_type
+
+
+@pytest.mark.parametrize(
+    ("register", "error_type"),
+    [
+        (_invalid_name_registration, DagInvalidTaskNameError),
+        (_duplicate_name_registration, DagDuplicateTaskError),
+        (_foreign_dependency_registration, DagForeignDependencyError),
+        (_cycle_registration, DagCycleError),
+    ],
+)
+def test_registration_error_type_is_rebuilt_on_replay(
+    register: Any,
+    error_type: type[DurableOperationError],
+) -> None:
+    seen: list[type[BaseException]] = []
+
+    def handler(_event: Any, context: Any) -> str:
+        with pytest.raises(ChildContextError) as exc_info:
+            dag(context, register, name="test_dag")
+        assert exc_info.value.__cause__ is not None
+        seen.append(type(exc_info.value.__cause__))
+        # The wait suspends the first invocation. The second invocation
+        # replays the failed DAG from its checkpoint.
+        context.wait(Duration.from_seconds(1), name="tail")
+        return "done"
+
+    result = _run(handler)
+
+    assert result.status is InvocationStatus.SUCCEEDED
+    assert seen == [error_type, error_type]
+
+
+def test_late_registration_error_type_is_rebuilt_on_replay() -> None:
+    captured: dict[str, Any] = {}
+    seen: list[type[BaseException]] = []
+
+    def register(d: DagContext) -> None:
+        captured["d"] = d
+
+    def late(_child: Any) -> None:
+        captured["d"].step(lambda _deps, _ctx: 1, name="late")
+
+    def handler(_event: Any, context: Any) -> str:
+        with pytest.raises(ChildContextError):
+            dag(context, register, name="test_dag")
+        with pytest.raises(ChildContextError) as exc_info:
+            context.run_in_child_context(late, name="late_caller")
+        assert exc_info.value.__cause__ is not None
+        seen.append(type(exc_info.value.__cause__))
+        context.wait(Duration.from_seconds(1), name="tail")
+        return "done"
+
+    result = _run(handler)
+
+    assert result.status is InvocationStatus.SUCCEEDED
+    assert seen == [DagRegistrationClosedError, DagRegistrationClosedError]
+
+
+@pytest.mark.parametrize(
+    "error_type",
+    [
+        DagInvalidTaskNameError,
+        DagDuplicateTaskError,
+        DagForeignDependencyError,
+        DagCycleError,
+        DagRegistrationClosedError,
+    ],
+)
+def test_dag_errors_reconstruct_from_checkpoint_error_fields(
+    error_type: type[DurableOperationError],
+) -> None:
+    original = error_type("boom")
+
+    error = ErrorObject.from_exception(original)
+    rebuilt = error.to_durable_operation_error()
+
+    assert type(rebuilt) is error_type
+    assert rebuilt.message == "boom"
+    assert error.type == f"{error_type.__module__}.{error_type.__qualname__}"
+
+
+def test_late_registration_from_stored_reference_fails_live() -> None:
+    captured: dict[str, Any] = {}
+
+    def register(d: DagContext) -> None:
+        captured["d"] = d
+        d.step(lambda _deps, _ctx: 1, name="a")
+
+    def handler(_event: Any, context: Any) -> None:
+        with pytest.raises(ChildContextError):
+            dag(context, register, name="test_dag")
+        captured["d"].step(lambda _deps, _ctx: 2, name="late")
+
+    result = _run(handler)
+
+    assert result.status is InvocationStatus.FAILED
+    assert result.error is not None
+    rebuilt = result.error.to_durable_operation_error()
+    assert type(rebuilt) is DagRegistrationClosedError
+
+
+def test_late_registration_error_reconstructs_from_checkpoint() -> None:
+    error = ErrorObject.from_exception(DagRegistrationClosedError("closed"))
+
+    rebuilt = error.to_durable_operation_error()
+
+    assert type(rebuilt) is DagRegistrationClosedError
+
+
+def test_outer_context_operation_inside_register_fails_execution() -> None:
+    def handler(_event: Any, context: Any) -> None:
+        def register(_d: DagContext) -> None:
+            context.step(lambda _ctx: 1, name="outer")
+
+        dag(context, register, name="test_dag")
+
+    result = _run(handler)
+
+    assert result.status is InvocationStatus.FAILED
+    assert result.error is not None
+    assert result.error.type == (
+        f"{ContextUsageError.__module__}.{ContextUsageError.__qualname__}"
+    )
+
+
+def test_context_usage_guard_allows_descendants_and_rejects_outer() -> None:
+    outer = DurableContext(
+        state=Mock(),
+        execution_context=ExecutionContext(durable_execution_arn="arn"),
+    )
+    active = outer.create_child_context("dag")
+    descendant = active.create_child_context("task")
+
+    with active._context_usage_guard():  # noqa: SLF001
+        active._validate_context_usage("Step")  # noqa: SLF001
+        descendant._validate_context_usage("Step")  # noqa: SLF001
+        with pytest.raises(ContextUsageError):
+            outer._validate_context_usage("Step")  # noqa: SLF001
+
+    # The guard restores the previous state on exit.
+    outer._validate_context_usage("Step")  # noqa: SLF001
+
+
+def test_task_ids_are_name_scoped_and_hashed() -> None:
+    captured: dict[str, Any] = {}
+
+    def register(d: DagContext) -> None:
+        captured["d"] = d
+        captured["first"] = d.step(lambda _deps, _ctx: 1, name="first")
+        captured["second"] = d.step(lambda _deps, _ctx: 2, name="second")
+
+    def handler(_event: Any, context: Any) -> None:
+        dag(context, register, name="test_dag")
+
+    _run(handler)
+
+    dag_id = captured["d"]._logical_dag_id  # noqa: SLF001
+    assert dag_id == "1"
+    assert captured["first"].logical_id == f"{dag_id}-DAG_NODE_T_first"
+    assert captured["first"].task_id == _hashed(f"{dag_id}-DAG_NODE_T_first")
+    assert captured["second"].task_id == _hashed(f"{dag_id}-DAG_NODE_T_second")
+    assert captured["first"].task_id != captured["second"].task_id
+
+
+def test_step_callback_receives_deps_accessor() -> None:
+    handle: TaskHandle[int] = TaskHandle(
+        name="a",
+        task_id="a",
+        logical_id="a",
+        dag=None,  # type: ignore[arg-type]
+    )
+    deps = Deps({handle: 42})
+
+    assert deps[handle] == 42
+    with pytest.raises(KeyError):
+        _ = Deps()[handle]
+
+
+def test_only_all_success_trigger_rule_is_accepted() -> None:
+    handle: TaskHandle[int] = TaskHandle(
+        name="a",
+        task_id="a",
+        logical_id="a",
+        dag=None,  # type: ignore[arg-type]
+    )
+
+    assert handle.trigger_rule(TriggerRule.ALL_SUCCESS) is handle
+    with pytest.raises(ValidationError):
+        handle.trigger_rule(TriggerRule.ALL_DONE)
+
+
+def test_after_rejects_foreign_handle() -> None:
+    def register(d: DagContext) -> None:
+        a = d.step(lambda _deps, _ctx: 1, name="a")
+        a.after(_foreign_handle())
+
+    def handler(_event: Any, context: Any) -> None:
+        dag(context, register, name="test_dag")
+
+    result = _run(handler)
+
+    assert result.status is InvocationStatus.FAILED
+    dag_operation = result.operations[0]
+    assert dag_operation.error is not None
+    rebuilt = dag_operation.error.to_durable_operation_error()
+    assert type(rebuilt) is DagForeignDependencyError
+
+
+def test_dag_internals_are_not_public() -> None:
+    for name in (
+        "task",
+        "DagContext",
+        "TaskHandle",
+        "DagConfig",
+        "Deps",
+        "TriggerRule",
+        "DagRegistrationClosedError",
+        "DagInvalidTaskNameError",
+        "DagDuplicateTaskError",
+        "DagForeignDependencyError",
+        "DagCycleError",
+    ):
+        assert not hasattr(sdk, name), name
+    # Importing the internal module sets a package attribute, but the entry
+    # point must not bind the function or list it in __all__.
+    assert "dag" not in sdk.__all__
+    assert not callable(getattr(sdk, "dag", None))
+    assert not hasattr(sdk.DurableContext, "dag")
+
+
+def test_unsupported_default_trigger_rule_fails_registration() -> None:
+    def register(d: DagContext) -> None:
+        d.step(lambda _deps, _ctx: 1, name="a")
+
+    def handler(_event: Any, context: Any) -> None:
+        dag(
+            context,
+            register,
+            name="test_dag",
+            config=DagConfig(default_trigger_rule=TriggerRule.ALL_DONE),
+        )
+
+    result = _run(handler)
+
+    assert result.status is InvocationStatus.FAILED
+    dag_operation = result.operations[0]
+    assert dag_operation.child_operations == []
+    assert dag_operation.error is not None
+    assert dag_operation.error.type == (
+        f"{ValidationError.__module__}.{ValidationError.__qualname__}"
+    )
+
+
+def test_dag_config_defaults() -> None:
+    config = DagConfig()
+
+    assert config.max_concurrency is None
+    assert config.default_trigger_rule is TriggerRule.ALL_SUCCESS

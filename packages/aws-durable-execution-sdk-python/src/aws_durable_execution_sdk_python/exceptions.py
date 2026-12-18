@@ -85,6 +85,15 @@ class ExecutionError(UnrecoverableError):
         super().__init__(message, termination_reason)
 
 
+class ContextUsageError(ExecutionError):
+    """An operation targeted a parent or sibling of the active context.
+
+    A DAG registration body or task body may only use the context it receives.
+    Reaching an outer context through a closure fails the execution before the
+    operation writes a checkpoint.
+    """
+
+
 class InvocationError(UnrecoverableError):
     """Error that should cause Lambda retry by throwing from handler."""
 
@@ -394,6 +403,41 @@ class CallbackSubmitterError(CallbackError):
     """Raised when the submitter step of a wait_for_callback fails."""
 
 
+class DagInvalidTaskNameError(DurableOperationError):
+    """A DAG task name does not satisfy the task-name rules.
+
+    Experimental; may change or be removed in a future release.
+    """
+
+
+class DagDuplicateTaskError(DurableOperationError):
+    """Two tasks in one DAG use the same name.
+
+    Experimental; may change or be removed in a future release.
+    """
+
+
+class DagForeignDependencyError(DurableOperationError):
+    """A task depends on a handle that this DAG did not create.
+
+    Experimental; may change or be removed in a future release.
+    """
+
+
+class DagCycleError(DurableOperationError):
+    """The DAG dependencies contain a cycle.
+
+    Experimental; may change or be removed in a future release.
+    """
+
+
+class DagRegistrationClosedError(DurableOperationError):
+    """A task method was called after DAG registration closed.
+
+    Experimental; may change or be removed in a future release.
+    """
+
+
 # Reconstruction registry for replay: only the SDK's own operation-error types.
 # Keys are fully-qualified class names (matching the wire ErrorType written by
 # ErrorObject.from_exception). Any other discriminator falls back to
@@ -410,6 +454,11 @@ _DURABLE_OPERATION_ERROR_REGISTRY: dict[str, type[DurableOperationError]] = {
         CallbackExternalError,
         CallbackTimeoutError,
         CallbackSubmitterError,
+        DagInvalidTaskNameError,
+        DagDuplicateTaskError,
+        DagForeignDependencyError,
+        DagCycleError,
+        DagRegistrationClosedError,
     ]
 }
 

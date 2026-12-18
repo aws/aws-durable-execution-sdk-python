@@ -126,6 +126,7 @@ class OperationSubType(StrEnum):
     WAIT_FOR_CALLBACK = "WaitForCallback"
     WAIT_FOR_CONDITION = "WaitForCondition"
     CHAINED_INVOKE = "ChainedInvoke"
+    DAG = "Dag"
 
 
 class InvocationStatus(Enum):
