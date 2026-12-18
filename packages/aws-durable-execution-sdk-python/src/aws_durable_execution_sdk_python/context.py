@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
-from threading import Lock, local
+from threading import Lock
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -34,7 +34,6 @@ from aws_durable_execution_sdk_python.exceptions import (
     CallbackSubmitterError,
     CallbackTimeoutError,
     ChildContextError,
-    ContextUsageError,
     StepError,
     SuspendExecution,
     ValidationError,
@@ -105,10 +104,6 @@ Params = ParamSpec("Params")
 logger = logging.getLogger(__name__)
 
 PASS_THROUGH_SERDES: SerDes[Any] = PassThroughSerDes()
-
-# The active context of the current thread for context-usage validation. A DAG
-# body sets it. An operation on a parent or sibling context then fails.
-_CONTEXT_USAGE_LOCAL = local()
 
 
 @dataclass(frozen=True)
@@ -356,7 +351,6 @@ class DurableContext(DurableContextProtocol):
         step_id_prefix: str | None = None,
         replay_status: ReplayStatus = ReplayStatus.NEW,
         logical_operation_id: str | None = None,
-        context_usage_parent: DurableContext | None = None,
     ) -> None:
         self.state: ExecutionState = state
         self.execution_context: ExecutionContext = execution_context
@@ -376,9 +370,6 @@ class DurableContext(DurableContextProtocol):
         # The un-hashed logical id of the operation that owns this context.
         # DAG task IDs use it as their scope.
         self._logical_operation_id: str | None = logical_operation_id
-        # The context this one was created from. Context-usage validation walks
-        # this chain to tell a child from a parent or sibling.
-        self._context_usage_parent: DurableContext | None = context_usage_parent
         self._step_counter: OrderedCounter = OrderedCounter()
 
         # Replay status is tracked per-context.
@@ -493,7 +484,6 @@ class DurableContext(DurableContextProtocol):
                 )
             ),
             logical_operation_id=logical_operation_id,
-            context_usage_parent=self,
         )
 
     # endregion factories
@@ -564,42 +554,6 @@ class DurableContext(DurableContextProtocol):
     def _next_operation_exists(self) -> bool:
         """True if a checkpoint exists for this context's next operation."""
         return self._peek_next_checkpoint().is_existent()
-
-    def _is_within_context(self, ancestor: DurableContext) -> bool:
-        """True when this context is ``ancestor`` or one of its descendants."""
-        current: DurableContext | None = self
-        while current is not None:
-            if current is ancestor:
-                return True
-            current = current._context_usage_parent  # noqa: SLF001
-        return False
-
-    @contextmanager
-    def _context_usage_guard(self) -> Iterator[None]:
-        """Make this context the only valid target for durable operations.
-
-        The DAG registration body and each task body run under this guard.
-        A call on an outer or sibling context raises ``ContextUsageError``
-        instead of writing an operation under the wrong parent.
-        """
-        previous = getattr(_CONTEXT_USAGE_LOCAL, "context", None)
-        _CONTEXT_USAGE_LOCAL.context = self
-        try:
-            yield
-        finally:
-            _CONTEXT_USAGE_LOCAL.context = previous
-
-    def _validate_context_usage(self, operation_name: str) -> None:
-        """Reject an operation on a parent or sibling of the active context."""
-        active = getattr(_CONTEXT_USAGE_LOCAL, "context", None)
-        if active is None or self._is_within_context(active):
-            return
-        msg = (
-            f'Context usage error in "{operation_name}": You are using a parent '
-            "or sibling context instead of the current child context. Use the "
-            "context passed to the current DAG body or task."
-        )
-        raise ContextUsageError(msg)
 
     @contextmanager
     def _replay_aware(
@@ -833,7 +787,6 @@ class DurableContext(DurableContextProtocol):
         is_virtual: bool = False,
     ) -> Iterator[_OperationReplayState]:
         """Allocate a counter-backed or explicit-id operation."""
-        self._validate_context_usage(str(sub_type))
         if operation_id is not None:
             with self._operation_replay_aware_for_explicit_id(
                 operation_id,

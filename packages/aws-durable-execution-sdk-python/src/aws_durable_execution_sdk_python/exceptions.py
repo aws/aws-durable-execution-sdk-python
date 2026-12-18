@@ -85,15 +85,6 @@ class ExecutionError(UnrecoverableError):
         super().__init__(message, termination_reason)
 
 
-class ContextUsageError(ExecutionError):
-    """An operation targeted a parent or sibling of the active context.
-
-    A DAG registration body or task body may only use the context it receives.
-    Reaching an outer context through a closure fails the execution before the
-    operation writes a checkpoint.
-    """
-
-
 class InvocationError(UnrecoverableError):
     """Error that should cause Lambda retry by throwing from handler."""
 

@@ -4,13 +4,11 @@ from __future__ import annotations
 
 import hashlib
 from typing import Any
-from unittest.mock import Mock
 
 import pytest
 
 import aws_durable_execution_sdk_python as sdk
 from aws_durable_execution_sdk_python.config import Duration
-from aws_durable_execution_sdk_python.context import DurableContext, ExecutionContext
 from aws_durable_execution_sdk_python.dag import (
     DagConfig,
     DagContext,
@@ -21,7 +19,6 @@ from aws_durable_execution_sdk_python.dag import (
 )
 from aws_durable_execution_sdk_python.exceptions import (
     ChildContextError,
-    ContextUsageError,
     DagCycleError,
     DagDuplicateTaskError,
     DagForeignDependencyError,
@@ -208,46 +205,35 @@ def test_late_registration_from_stored_reference_fails_live() -> None:
     assert type(rebuilt) is DagRegistrationClosedError
 
 
+def test_late_registration_from_stored_reference_fails_on_replay() -> None:
+    captured: dict[str, Any] = {}
+    seen: list[type[BaseException]] = []
+
+    def register(d: DagContext) -> None:
+        captured["d"] = d
+        d.step(lambda _deps, _ctx: 1, name="a")
+
+    def handler(_event: Any, context: Any) -> str:
+        with pytest.raises(ChildContextError):
+            dag(context, register, name="test_dag")
+        with pytest.raises(DagRegistrationClosedError) as exc_info:
+            captured["d"].step(lambda _deps, _ctx: 2, name="late")
+        seen.append(type(exc_info.value))
+        context.wait(Duration.from_seconds(1), name="tail")
+        return "done"
+
+    result = _run(handler)
+
+    assert result.status is InvocationStatus.SUCCEEDED
+    assert seen == [DagRegistrationClosedError, DagRegistrationClosedError]
+
+
 def test_late_registration_error_reconstructs_from_checkpoint() -> None:
     error = ErrorObject.from_exception(DagRegistrationClosedError("closed"))
 
     rebuilt = error.to_durable_operation_error()
 
     assert type(rebuilt) is DagRegistrationClosedError
-
-
-def test_outer_context_operation_inside_register_fails_execution() -> None:
-    def handler(_event: Any, context: Any) -> None:
-        def register(_d: DagContext) -> None:
-            context.step(lambda _ctx: 1, name="outer")
-
-        dag(context, register, name="test_dag")
-
-    result = _run(handler)
-
-    assert result.status is InvocationStatus.FAILED
-    assert result.error is not None
-    assert result.error.type == (
-        f"{ContextUsageError.__module__}.{ContextUsageError.__qualname__}"
-    )
-
-
-def test_context_usage_guard_allows_descendants_and_rejects_outer() -> None:
-    outer = DurableContext(
-        state=Mock(),
-        execution_context=ExecutionContext(durable_execution_arn="arn"),
-    )
-    active = outer.create_child_context("dag")
-    descendant = active.create_child_context("task")
-
-    with active._context_usage_guard():  # noqa: SLF001
-        active._validate_context_usage("Step")  # noqa: SLF001
-        descendant._validate_context_usage("Step")  # noqa: SLF001
-        with pytest.raises(ContextUsageError):
-            outer._validate_context_usage("Step")  # noqa: SLF001
-
-    # The guard restores the previous state on exit.
-    outer._validate_context_usage("Step")  # noqa: SLF001
 
 
 def test_task_ids_are_name_scoped_and_hashed() -> None:

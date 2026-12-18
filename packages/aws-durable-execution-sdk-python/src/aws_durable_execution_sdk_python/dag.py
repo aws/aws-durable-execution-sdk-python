@@ -349,9 +349,8 @@ def dag(
     def body(child_context: DurableContext) -> NoReturn:
         d = DagContext(child_context, name=name, config=dag_config)
         try:
-            with child_context._context_usage_guard():  # noqa: SLF001
-                register(d)
-                d._validate_registration()  # noqa: SLF001
+            register(d)
+            d._validate_registration()  # noqa: SLF001
         finally:
             d._closed = True  # noqa: SLF001
         msg = "DAG execution is not implemented yet."
