@@ -5,6 +5,10 @@ from __future__ import annotations
 import datetime
 from typing import TYPE_CHECKING
 
+from aws_durable_execution_sdk_python.exceptions import (
+    CheckpointError,
+    DurableApiErrorCategory,
+)
 from aws_durable_execution_sdk_python.lambda_service import (
     CheckpointOutput,
     DurableServiceClient,
@@ -12,6 +16,7 @@ from aws_durable_execution_sdk_python.lambda_service import (
     StateOutput,
 )
 
+from aws_durable_execution_sdk_python_testing.exceptions import ValidationException
 from aws_durable_execution_sdk_python_testing.clock import real_now
 from aws_durable_execution_sdk_python_testing.checkpoint.processor import (
     CheckpointProcessor,
@@ -53,7 +58,10 @@ class InMemoryServiceClient(DurableServiceClient):
         task = CheckpointTask(
             self._checkpoint_processor, checkpoint_token, updates, client_token
         )
-        return self._registry.submit(durable_execution_arn, task).result()
+        try:
+            return self._registry.submit(durable_execution_arn, task).result()
+        except ValidationException as exc:
+            raise CheckpointError(str(exc), DurableApiErrorCategory.EXECUTION) from exc
 
     def get_execution_state(
         self,

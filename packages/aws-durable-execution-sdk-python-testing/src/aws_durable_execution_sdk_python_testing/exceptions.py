@@ -153,6 +153,16 @@ class InvalidParameterValueException(AwsApiException):
         return {"Type": "InvalidParameterValueException", "message": self.message}
 
 
+class ValidationException(AwsApiException):
+    """Request members do not satisfy service model constraints."""
+
+    http_status_code = 400
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize the model validation error."""
+        return {"Type": "ValidationException", "message": str(self)}
+
+
 class ResourceNotFoundException(AwsApiException):
     """Exception for resource not found errors."""
 
