@@ -196,6 +196,7 @@ dependencies = [
 
 [tool.hatch.envs.test-wheel-otel.scripts]
 test = [
+  "pytest .github/tests/install_otel_test_wheels_test.py {args}",
   "python .github/scripts/install_otel_test_wheels.py",
   "pytest packages/aws-durable-execution-sdk-python-otel/tests {args}",
   "pytest .github/tests/otel_lifecycle_compatibility_test.py {args}",
