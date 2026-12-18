@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -167,6 +167,27 @@ def test_registration_error_type_is_rebuilt_on_replay(
     assert seen == [error_type, error_type]
 
 
+def test_non_string_task_name_is_rejected() -> None:
+    d = _open_dag()
+
+    with pytest.raises(DagInvalidTaskNameError, match="Invalid DAG task name"):
+        d.step(lambda _deps, _ctx: 1, name=cast(Any, 123))
+
+
+def test_non_task_handle_dependency_is_rejected() -> None:
+    d = _open_dag()
+
+    with pytest.raises(
+        DagForeignDependencyError,
+        match="was not created by this DAG's registration",
+    ):
+        d.step(
+            lambda _deps, _ctx: 1,
+            name="task",
+            deps=cast(Any, [["not", "a", "task", "handle"]]),
+        )
+
+
 def test_100_character_task_name_is_accepted() -> None:
     captured: dict[str, Any] = {}
     name = "a" * 100
@@ -206,6 +227,30 @@ def test_acyclic_dependency_edge_is_accepted() -> None:
 
     assert result.status is InvocationStatus.SUCCEEDED
     assert captured["second"]._deps == (captured["first"],)  # noqa: SLF001
+
+
+def test_diamond_dependency_graph_is_accepted() -> None:
+    captured: dict[str, TaskHandle[Any]] = {}
+
+    def register(d: DagContext) -> None:
+        a = d.step(lambda _deps, _ctx: 1, name="a")
+        captured["b"] = d.step(lambda _deps, _ctx: 2, name="b", deps=[a])
+        captured["c"] = d.step(lambda _deps, _ctx: 3, name="c", deps=[a])
+        captured["d"] = d.step(
+            lambda _deps, _ctx: 4,
+            name="d",
+            deps=[captured["b"], captured["c"]],
+        )
+
+    def handler(_event: Any, context: Any) -> None:
+        with pytest.raises(ChildContextError) as exc_info:
+            dag(context, register, name="test_dag")
+        _assert_registration_reached_scheduler(exc_info)
+
+    result = _run(handler)
+
+    assert result.status is InvocationStatus.SUCCEEDED
+    assert captured["d"]._deps == (captured["b"], captured["c"])  # noqa: SLF001
 
 
 def test_acyclic_after_edge_is_accepted() -> None:
