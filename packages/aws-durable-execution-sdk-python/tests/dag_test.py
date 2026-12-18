@@ -1,4 +1,4 @@
-"""Tests for the internal T2 DAG registration path."""
+"""Tests for the internal DAG registration path."""
 
 from __future__ import annotations
 

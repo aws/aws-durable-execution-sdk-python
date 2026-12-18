@@ -2,7 +2,7 @@
 
 Experimental; may change or be removed in a future release.
 
-This module is not exported from the package entry point yet. T2 registers
+This module is not exported from the package entry point yet. It registers
 and validates tasks only; no task runs.
 """
 
@@ -297,7 +297,7 @@ def task(
     """Register one task through the shared internal path.
 
     ``start`` receives the logical task ID and runs the native operation under
-    it through the T1 explicit-ID path. The scheduler calls
+    it through the explicit-ID path. The scheduler calls
     ``start(context, handle.logical_id, resolved)`` at execution time. It never
     runs during registration.
     """
@@ -350,7 +350,7 @@ def _validate_task_name(name: str) -> None:
 
 
 class _DagNotImplementedError(NotImplementedError):
-    """T2 placeholder. T3 replaces it with the scheduler."""
+    """Placeholder until the scheduler is implemented."""
 
 
 def dag(
@@ -360,7 +360,7 @@ def dag(
     name: str,
     config: DagConfig | None = None,
 ) -> Any:
-    """Register and validate a DAG, then fail because T2 has no scheduler.
+    """Register and validate a DAG, then fail because the scheduler is not implemented yet.
 
     Experimental; may change or be removed in a future release.
 
