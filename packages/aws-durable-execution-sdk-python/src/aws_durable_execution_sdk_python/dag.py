@@ -140,6 +140,12 @@ class Deps:
         self._values: dict[TaskHandle[Any], Any] = dict(values or {})
 
     def __getitem__(self, handle: TaskHandle[T]) -> T:
+        """Return a successful dependency's value.
+
+        Experimental; may change or be removed in a future release.
+
+        A missing or unsuccessful dependency raises ``KeyError``.
+        """
         try:
             return self._values[handle]
         except KeyError:
