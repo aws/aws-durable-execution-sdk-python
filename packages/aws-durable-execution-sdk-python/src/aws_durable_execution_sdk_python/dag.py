@@ -102,12 +102,17 @@ class TaskHandle(Generic[T]):
         self._run_if: Callable[[Deps], bool] | None = run_if
 
     def after(self, *deps: TaskHandle[Any]) -> TaskHandle[T]:
-        """Add ordering-only dependencies and return this handle."""
+        """Add ordering-only dependencies and return this handle.
+
+        Experimental; may change or be removed in a future release.
+        """
         self._after = (*self._after, *deps)
         return self
 
     def trigger_rule(self, rule: TriggerRule) -> TaskHandle[T]:
         """Set the trigger rule.
+
+        Experimental; may change or be removed in a future release.
 
         Only ``ALL_SUCCESS`` is accepted until the scheduler supports the other
         rules.
@@ -145,6 +150,10 @@ class DagContext:
     """The registration context passed to a DAG's ``register`` callback.
 
     Experimental; may change or be removed in a future release.
+
+    Inside ``register`` and inside a task, use only ``d`` and the context that
+    the task receives. An operation on an outer context is a developer error.
+    The SDK does not check for it.
     """
 
     def __init__(
@@ -342,7 +351,9 @@ def dag(
     Experimental; may change or be removed in a future release.
 
     The DAG runs as a child context with subtype ``Dag``. Registration closes
-    when ``register`` returns.
+    when ``register`` returns. Inside ``register`` and inside a task, use only
+    ``d`` and the context that the task receives. An operation on an outer
+    context is a developer error. The SDK does not check for it.
     """
     dag_config: DagConfig = config or DagConfig()
 
