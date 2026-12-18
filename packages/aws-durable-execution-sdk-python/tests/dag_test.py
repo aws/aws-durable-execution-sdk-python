@@ -257,6 +257,30 @@ def test_task_ids_are_name_scoped_and_hashed() -> None:
     assert captured["first"].task_id != captured["second"].task_id
 
 
+def test_start_runs_operation_under_handle_task_id() -> None:
+    captured: dict[str, Any] = {}
+
+    def register(d: DagContext) -> None:
+        captured["handle"] = d.step(lambda _deps, _ctx: 1, name="a")
+
+    def handler(_event: Any, context: Any) -> str:
+        with pytest.raises(ChildContextError):
+            dag(context, register, name="test_dag")
+        handle = captured["handle"]
+        start = handle._start  # noqa: SLF001
+        assert start is not None
+        start(context, handle.logical_id, {})
+        return "done"
+
+    result = _run(handler)
+
+    handle = captured["handle"]
+    assert handle.logical_id == "1-DAG_NODE_T_a"
+    assert handle.task_id == _hashed("1-DAG_NODE_T_a")
+    started = next(op for op in result.operations if op.name == "a")
+    assert started.operation_id == handle.task_id
+
+
 def test_step_callback_receives_deps_accessor() -> None:
     handle: TaskHandle[int] = TaskHandle(
         name="a",

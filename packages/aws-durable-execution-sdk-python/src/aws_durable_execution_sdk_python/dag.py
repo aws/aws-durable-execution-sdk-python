@@ -91,6 +91,8 @@ class TaskHandle(Generic[T]):
         dag: DagContext,
         deps: tuple[TaskHandle[Any], ...] = (),
         run_if: Callable[[Deps], bool] | None = None,
+        start: Callable[[DurableContext, str, Mapping[TaskHandle[Any], Any]], T]
+        | None = None,
     ) -> None:
         self.name: str = name
         self.task_id: str = task_id
@@ -100,6 +102,9 @@ class TaskHandle(Generic[T]):
         self._after: tuple[TaskHandle[Any], ...] = ()
         self._trigger_rule: TriggerRule = TriggerRule.ALL_SUCCESS
         self._run_if: Callable[[Deps], bool] | None = run_if
+        self._start: (
+            Callable[[DurableContext, str, Mapping[TaskHandle[Any], Any]], T] | None
+        ) = start
 
     def after(self, *deps: TaskHandle[Any]) -> TaskHandle[T]:
         """Add ordering-only dependencies and return this handle.
@@ -223,11 +228,11 @@ class DagContext:
 
         def start(
             context: DurableContext,
-            task_id: str,
+            logical_id: str,
             resolved: Mapping[TaskHandle[Any], Any],
         ) -> T:
             return context._step_with_explicit_id(  # noqa: SLF001
-                task_id,
+                logical_id,
                 lambda step_context: func(Deps(resolved), step_context),
                 name=name,
                 config=config,
@@ -291,8 +296,10 @@ def task(
 ) -> TaskHandle[T]:
     """Register one task through the shared internal path.
 
-    ``start`` runs the native operation under the task ID. The scheduler calls
-    it at execution time. It never runs during registration.
+    ``start`` receives the logical task ID and runs the native operation under
+    it through the T1 explicit-ID path. The scheduler calls
+    ``start(context, handle.logical_id, resolved)`` at execution time. It never
+    runs during registration.
     """
     d._require_open()  # noqa: SLF001
     _validate_task_name(name)
@@ -319,6 +326,7 @@ def task(
         dag=d,
         deps=tuple(deps),
         run_if=run_if,
+        start=start,
     )
     d._handles.append(handle)  # noqa: SLF001
     d._handle_set.add(handle)  # noqa: SLF001
