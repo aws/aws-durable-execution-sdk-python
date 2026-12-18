@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -48,17 +49,39 @@ def _run(handler: Any) -> Any:
         return runner.run(input="{}")
 
 
+def _assert_registration_reached_scheduler(exc_info: Any) -> None:
+    cause = exc_info.value.__cause__
+    assert type(cause) is DurableOperationError
+    assert getattr(cause, "message", None) == "DAG execution is not implemented yet."
+
+
+def _open_dag() -> DagContext:
+    return DagContext(
+        SimpleNamespace(_logical_operation_id="1"),  # type: ignore[arg-type]
+        name="test_dag",
+        config=DagConfig(),
+    )
+
+
 def _foreign_handle() -> TaskHandle[Any]:
     return TaskHandle(
         name="foreign",
         task_id="foreign",
         logical_id="foreign",
-        dag=None,  # type: ignore[arg-type]
+        dag=_open_dag(),
     )
 
 
 def _invalid_name_registration(d: DagContext) -> None:
     d.step(lambda _deps, _ctx: 1, name="bad-name")
+
+
+def _too_long_name_registration(d: DagContext) -> None:
+    d.step(lambda _deps, _ctx: 1, name="a" * 101)
+
+
+def _reserved_marker_name_registration(d: DagContext) -> None:
+    d.step(lambda _deps, _ctx: 1, name="badDAG_NODE_T_name")
 
 
 def _duplicate_name_registration(d: DagContext) -> None:
@@ -80,6 +103,8 @@ def _cycle_registration(d: DagContext) -> None:
     ("register", "error_type"),
     [
         (_invalid_name_registration, DagInvalidTaskNameError),
+        (_too_long_name_registration, DagInvalidTaskNameError),
+        (_reserved_marker_name_registration, DagInvalidTaskNameError),
         (_duplicate_name_registration, DagDuplicateTaskError),
         (_foreign_dependency_registration, DagForeignDependencyError),
         (_cycle_registration, DagCycleError),
@@ -109,6 +134,8 @@ def test_registration_error_fails_dag_without_task_events(
     ("register", "error_type"),
     [
         (_invalid_name_registration, DagInvalidTaskNameError),
+        (_too_long_name_registration, DagInvalidTaskNameError),
+        (_reserved_marker_name_registration, DagInvalidTaskNameError),
         (_duplicate_name_registration, DagDuplicateTaskError),
         (_foreign_dependency_registration, DagForeignDependencyError),
         (_cycle_registration, DagCycleError),
@@ -134,6 +161,47 @@ def test_registration_error_type_is_rebuilt_on_replay(
 
     assert result.status is InvocationStatus.SUCCEEDED
     assert seen == [error_type, error_type]
+
+
+def test_100_character_task_name_is_accepted() -> None:
+    captured: dict[str, Any] = {}
+    name = "a" * 100
+
+    def register(d: DagContext) -> None:
+        captured["handle"] = d.step(lambda _deps, _ctx: 1, name=name)
+
+    def handler(_event: Any, context: Any) -> None:
+        with pytest.raises(ChildContextError) as exc_info:
+            dag(context, register, name="test_dag")
+        _assert_registration_reached_scheduler(exc_info)
+
+    result = _run(handler)
+
+    assert result.status is InvocationStatus.SUCCEEDED
+    assert captured["handle"].name == name
+
+
+def test_acyclic_dependency_edge_is_accepted() -> None:
+    captured: dict[str, Any] = {}
+
+    def register(d: DagContext) -> None:
+        first = d.step(lambda _deps, _ctx: 1, name="first")
+        captured["first"] = first
+        captured["second"] = d.step(
+            lambda _deps, _ctx: 2,
+            name="second",
+            deps=[first],
+        )
+
+    def handler(_event: Any, context: Any) -> None:
+        with pytest.raises(ChildContextError) as exc_info:
+            dag(context, register, name="test_dag")
+        _assert_registration_reached_scheduler(exc_info)
+
+    result = _run(handler)
+
+    assert result.status is InvocationStatus.SUCCEEDED
+    assert captured["second"]._deps == (captured["first"],)  # noqa: SLF001
 
 
 def test_late_registration_error_type_is_rebuilt_on_replay() -> None:
@@ -228,6 +296,34 @@ def test_late_registration_from_stored_reference_fails_on_replay() -> None:
     assert seen == [DagRegistrationClosedError, DagRegistrationClosedError]
 
 
+def test_retained_handle_mutations_fail_after_registration_closes() -> None:
+    captured: dict[str, Any] = {}
+    seen: list[str] = []
+
+    def register(d: DagContext) -> None:
+        captured["first"] = d.step(lambda _deps, _ctx: 1, name="first")
+        captured["second"] = d.step(lambda _deps, _ctx: 2, name="second")
+
+    def handler(_event: Any, context: Any) -> None:
+        with pytest.raises(ChildContextError):
+            dag(context, register, name="test_dag")
+        try:
+            captured["first"].after(captured["second"])
+        except DagRegistrationClosedError:
+            seen.append("after")
+        try:
+            captured["first"].trigger_rule(TriggerRule.ALL_SUCCESS)
+        except DagRegistrationClosedError:
+            seen.append("trigger_rule")
+
+    result = _run(handler)
+
+    assert result.status is InvocationStatus.SUCCEEDED
+    assert seen == ["after", "trigger_rule"]
+    assert captured["first"]._after == ()  # noqa: SLF001
+    assert captured["first"]._trigger_rule is TriggerRule.ALL_SUCCESS  # noqa: SLF001
+
+
 def test_late_registration_error_reconstructs_from_checkpoint() -> None:
     error = ErrorObject.from_exception(DagRegistrationClosedError("closed"))
 
@@ -245,10 +341,13 @@ def test_task_ids_are_name_scoped_and_hashed() -> None:
         captured["second"] = d.step(lambda _deps, _ctx: 2, name="second")
 
     def handler(_event: Any, context: Any) -> None:
-        dag(context, register, name="test_dag")
+        with pytest.raises(ChildContextError) as exc_info:
+            dag(context, register, name="test_dag")
+        _assert_registration_reached_scheduler(exc_info)
 
-    _run(handler)
+    result = _run(handler)
 
+    assert result.status is InvocationStatus.SUCCEEDED
     dag_id = captured["d"]._logical_dag_id  # noqa: SLF001
     assert dag_id == "1"
     assert captured["first"].logical_id == f"{dag_id}-DAG_NODE_T_first"
@@ -264,8 +363,9 @@ def test_start_runs_operation_under_handle_task_id() -> None:
         captured["handle"] = d.step(lambda _deps, _ctx: 1, name="a")
 
     def handler(_event: Any, context: Any) -> str:
-        with pytest.raises(ChildContextError):
+        with pytest.raises(ChildContextError) as exc_info:
             dag(context, register, name="test_dag")
+        _assert_registration_reached_scheduler(exc_info)
         handle = captured["handle"]
         start = handle._start  # noqa: SLF001
         assert start is not None
@@ -286,7 +386,7 @@ def test_step_callback_receives_deps_accessor() -> None:
         name="a",
         task_id="a",
         logical_id="a",
-        dag=None,  # type: ignore[arg-type]
+        dag=_open_dag(),
     )
     deps = Deps({handle: 42})
 
@@ -300,7 +400,7 @@ def test_only_all_success_trigger_rule_is_accepted() -> None:
         name="a",
         task_id="a",
         logical_id="a",
-        dag=None,  # type: ignore[arg-type]
+        dag=_open_dag(),
     )
 
     assert handle.trigger_rule(TriggerRule.ALL_SUCCESS) is handle

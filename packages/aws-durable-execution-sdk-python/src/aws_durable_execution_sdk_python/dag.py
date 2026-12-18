@@ -111,6 +111,7 @@ class TaskHandle(Generic[T]):
 
         Experimental; may change or be removed in a future release.
         """
+        self._dag._require_open()  # noqa: SLF001
         self._after = (*self._after, *deps)
         return self
 
@@ -122,6 +123,7 @@ class TaskHandle(Generic[T]):
         Only ``ALL_SUCCESS`` is accepted until the scheduler supports the other
         rules.
         """
+        self._dag._require_open()  # noqa: SLF001
         if rule is not TriggerRule.ALL_SUCCESS:
             msg = (
                 f"Unsupported trigger rule {rule!r} for DAG task "
