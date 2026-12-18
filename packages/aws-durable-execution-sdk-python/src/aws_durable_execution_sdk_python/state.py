@@ -677,6 +677,11 @@ class ExecutionState:
 
         self._plugin_executor.on_operation_replay(operation)
 
+    @property
+    def has_plugins(self) -> bool:
+        """Whether branch workers need to inherit plugin context."""
+        return self._plugin_executor.has_plugins
+
     def provide_propagation_metadata(
         self, identifier: OperationIdentifier, target_function_name: str
     ) -> PropagationMetadata:

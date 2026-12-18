@@ -303,7 +303,7 @@ class ConcurrentExecutor(Generic[CallableType, ResultType]):
 
         def submit(branch: Branch[CallableType, ResultType]) -> None:
             branch.start()
-            if execution_state._plugin_executor._plugins:  # noqa: SLF001
+            if execution_state.has_plugins:
                 # Every admission/resume gets its own Context. Branch bindings
                 # cannot leak into siblings, the coordinator, or reused workers.
                 pool.submit(
