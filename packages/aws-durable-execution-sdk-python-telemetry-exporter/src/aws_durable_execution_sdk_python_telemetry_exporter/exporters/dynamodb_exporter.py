@@ -30,6 +30,13 @@ class DynamoDBExporter:
     The partition key holds ``executionArn``. With the default sort key
     (``sk`` = ``emittedAt``) every export adds a new item, keeping the full
     history. With ``sort_key=None`` later exports overwrite the item.
+
+    ``max_record_size_bytes`` (default 400,000) limits the DynamoDB item
+    size of the written item, key attributes included, computed with the
+    rules in the DynamoDB guide's "DynamoDB item sizes and formats":
+    ``measure`` returns that size. It can differ from the size of the
+    record's JSON in either direction, for example a list element costs one
+    byte more than its JSON comma.
     """
 
     def __init__(
@@ -67,12 +74,23 @@ class DynamoDBExporter:
     def render(self, record: dict[str, Any]) -> dict[str, Any]:
         return with_operations_by_name(record)
 
+    def measure(self, rendered: Any) -> int | None:
+        """Return the DynamoDB item size of the item written for ``rendered``.
+
+        ``None`` when a string has no UTF-8 encoding (a lone surrogate).
+        """
+        try:
+            return sum(
+                _utf8_size(name) + _value_size(value)
+                for name, value in self._item(rendered).items()
+            )
+        except UnicodeEncodeError:
+            return None
+
     def export(self, record: dict[str, Any]) -> None:
-        item = self.render(record)
-        item[self.partition_key] = record["executionArn"]
-        if self.sort_key:
-            item[self.sort_key] = record["emittedAt"]
-        self._client.put_item(TableName=self.table_name, Item=self._marshal(item))
+        self._client.put_item(
+            TableName=self.table_name, Item=self._item(self.render(record))
+        )
 
     def flush(self) -> None:
         return None
@@ -99,6 +117,13 @@ class DynamoDBExporter:
             return text
         return decimal.Decimal(text)
 
+    def _item(self, rendered: dict[str, Any]) -> dict[str, Any]:
+        item = dict(rendered)
+        item[self.partition_key] = rendered["executionArn"]
+        if self.sort_key:
+            item[self.sort_key] = rendered["emittedAt"]
+        return self._marshal(item)
+
     def _marshal(self, item: dict[str, Any]) -> dict[str, Any]:
         # DynamoDB numbers must be ``Decimal``; a JSON round trip converts every
         # number and leaves the rest of the record untouched.
@@ -109,3 +134,29 @@ class DynamoDBExporter:
             parse_constant=str,
         )
         return {key: self._serializer.serialize(value) for key, value in plain.items()}
+
+
+def _utf8_size(text: str) -> int:
+    return len(text.encode("utf-8"))
+
+
+def _value_size(value: dict[str, Any]) -> int:
+    """Return the size of a marshalled attribute value, without its name.
+
+    ``_marshal`` produces only the S, N, BOOL, NULL, L and M types. A list or
+    map costs 3 bytes plus 1 byte per element, and a map element also counts
+    its key. A number costs 1 byte per two significant digits plus 1 byte.
+    """
+    ((kind, data),) = value.items()
+    if kind == "S":
+        return _utf8_size(data)
+    if kind == "N":
+        digits = "".join(map(str, decimal.Decimal(data).as_tuple().digits))
+        return (len(digits.strip("0")) + 1) // 2 + 1
+    if kind == "L":
+        return 3 + sum(1 + _value_size(element) for element in data)
+    if kind == "M":
+        return 3 + sum(
+            1 + _utf8_size(key) + _value_size(element) for key, element in data.items()
+        )
+    return 1  # BOOL or NULL

@@ -180,6 +180,23 @@ def test_dynamodb_marshal_applies_the_service_magnitude_range():
     ]
 
 
+def test_dynamodb_item_size_not_json_size_bounds_the_record(caplog):
+    # 130,000 empty lists: 3 bytes each as JSON ("[]," ), so the record JSON
+    # stays under the 400,000-byte default, but 4 bytes each as a DynamoDB
+    # list element (3 bytes of list overhead plus 1 byte of element overhead),
+    # so the item is about 520 KB, over the 400 KB item limit.
+    client = StubDynamoDBClient()
+    exporter = DynamoDBExporter(table_name="t", client=client)
+    empties = "[" + ",".join(["[]"] * 130_000) + "]"
+    with caplog.at_level(logging.WARNING):
+        _run(exporter, [_op("big", 0, result=empties)])
+    assert "failed" not in caplog.text
+    item = client.items[0]
+    assert item["truncated"] == {"BOOL": True}
+    summary = item["operationsByName"]["M"]["big"]["M"]
+    assert "result" not in summary
+
+
 # -- B2: LambdaLogExporter bounds the printed line ------------------------------
 
 
