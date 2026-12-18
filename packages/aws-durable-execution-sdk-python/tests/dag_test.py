@@ -16,6 +16,7 @@ from aws_durable_execution_sdk_python.dag import (
     Deps,
     TaskHandle,
     TriggerRule,
+    _DagNotImplementedError,
     dag,
 )
 from aws_durable_execution_sdk_python.exceptions import (
@@ -52,6 +53,9 @@ def _run(handler: Any) -> Any:
 def _assert_registration_reached_scheduler(exc_info: Any) -> None:
     cause = exc_info.value.__cause__
     assert type(cause) is DurableOperationError
+    assert getattr(cause, "error_type", None) == (
+        f"{_DagNotImplementedError.__module__}.{_DagNotImplementedError.__qualname__}"
+    )
     assert getattr(cause, "message", None) == "DAG execution is not implemented yet."
 
 
@@ -204,6 +208,26 @@ def test_acyclic_dependency_edge_is_accepted() -> None:
     assert captured["second"]._deps == (captured["first"],)  # noqa: SLF001
 
 
+def test_acyclic_after_edge_is_accepted() -> None:
+    captured: dict[str, Any] = {}
+
+    def register(d: DagContext) -> None:
+        captured["first"] = d.step(lambda _deps, _ctx: 1, name="first")
+        captured["second"] = d.step(lambda _deps, _ctx: 2, name="second").after(
+            captured["first"]
+        )
+
+    def handler(_event: Any, context: Any) -> None:
+        with pytest.raises(ChildContextError) as exc_info:
+            dag(context, register, name="test_dag")
+        _assert_registration_reached_scheduler(exc_info)
+
+    result = _run(handler)
+
+    assert result.status is InvocationStatus.SUCCEEDED
+    assert captured["second"]._after == (captured["first"],)  # noqa: SLF001
+
+
 def test_late_registration_error_type_is_rebuilt_on_replay() -> None:
     captured: dict[str, Any] = {}
     seen: list[type[BaseException]] = []
@@ -215,8 +239,9 @@ def test_late_registration_error_type_is_rebuilt_on_replay() -> None:
         captured["d"].step(lambda _deps, _ctx: 1, name="late")
 
     def handler(_event: Any, context: Any) -> str:
-        with pytest.raises(ChildContextError):
+        with pytest.raises(ChildContextError) as exc_info:
             dag(context, register, name="test_dag")
+        _assert_registration_reached_scheduler(exc_info)
         with pytest.raises(ChildContextError) as exc_info:
             context.run_in_child_context(late, name="late_caller")
         assert exc_info.value.__cause__ is not None
@@ -261,8 +286,9 @@ def test_late_registration_from_stored_reference_fails_live() -> None:
         d.step(lambda _deps, _ctx: 1, name="a")
 
     def handler(_event: Any, context: Any) -> None:
-        with pytest.raises(ChildContextError):
+        with pytest.raises(ChildContextError) as exc_info:
             dag(context, register, name="test_dag")
+        _assert_registration_reached_scheduler(exc_info)
         captured["d"].step(lambda _deps, _ctx: 2, name="late")
 
     result = _run(handler)
@@ -282,11 +308,12 @@ def test_late_registration_from_stored_reference_fails_on_replay() -> None:
         d.step(lambda _deps, _ctx: 1, name="a")
 
     def handler(_event: Any, context: Any) -> str:
-        with pytest.raises(ChildContextError):
+        with pytest.raises(ChildContextError) as exc_info:
             dag(context, register, name="test_dag")
-        with pytest.raises(DagRegistrationClosedError) as exc_info:
+        _assert_registration_reached_scheduler(exc_info)
+        with pytest.raises(DagRegistrationClosedError) as closed_exc_info:
             captured["d"].step(lambda _deps, _ctx: 2, name="late")
-        seen.append(type(exc_info.value))
+        seen.append(type(closed_exc_info.value))
         context.wait(Duration.from_seconds(1), name="tail")
         return "done"
 
@@ -305,8 +332,9 @@ def test_retained_handle_mutations_fail_after_registration_closes() -> None:
         captured["second"] = d.step(lambda _deps, _ctx: 2, name="second")
 
     def handler(_event: Any, context: Any) -> None:
-        with pytest.raises(ChildContextError):
+        with pytest.raises(ChildContextError) as exc_info:
             dag(context, register, name="test_dag")
+        _assert_registration_reached_scheduler(exc_info)
         try:
             captured["first"].after(captured["second"])
         except DagRegistrationClosedError:
