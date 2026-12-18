@@ -336,7 +336,7 @@ def task(
 def _validate_task_name(name: str) -> None:
     if (
         not isinstance(name, str)
-        or not 1 <= len(name) <= _TASK_NAME_MAX_LENGTH
+        or len(name) > _TASK_NAME_MAX_LENGTH
         or _TASK_NAME_PATTERN.fullmatch(name) is None
         or _DAG_NODE_MARKER in name
     ):
