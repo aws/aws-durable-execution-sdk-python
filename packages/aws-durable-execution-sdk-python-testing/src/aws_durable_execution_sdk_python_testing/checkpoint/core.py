@@ -10,6 +10,10 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, NamedTuple
 
+from aws_durable_execution_sdk_python_testing.checkpoint.effects import (
+    Completed,
+    Failed,
+)
 from aws_durable_execution_sdk_python_testing.checkpoint.validators.checkpoint import (
     CheckpointValidator,
 )
@@ -129,9 +133,11 @@ class CheckpointCore:
         # The checkpoint response returns the full unseen delta in a single
         # response. Advance handler_seen_seq to cover every returned op so
         # the next delta carries only operations touched after this response.
-        # Paused checkpoints persist updates without delivering any state.
+        # Completion effects run after this transaction, so the stored status
+        # cannot yet tell us whether the handler can receive more state.
+        terminal = any(isinstance(effect, (Completed, Failed)) for effect in effects)
         response_ops: list[Operation] = (
-            [] if execution.is_paused else paginator.unseen_operations()
+            [] if terminal or execution.is_paused else paginator.unseen_operations()
         )
         if response_ops:
             highest_delivered_seq: int = max(
@@ -155,7 +161,7 @@ class CheckpointCore:
         # idempotency record. A retry of this checkpoint will fail rather than be
         # answered again.
 
-        outbound_token: str | None = new_token
+        outbound_token: str | None = None if terminal else new_token
         if execution.is_paused:
             outbound_token = None
             execution.defer_invocation()
