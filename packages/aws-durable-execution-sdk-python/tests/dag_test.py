@@ -188,6 +188,23 @@ def test_non_task_handle_dependency_is_rejected() -> None:
         )
 
 
+def test_unregistered_handle_from_current_dag_is_rejected() -> None:
+    d = _open_dag()
+    d.step(lambda _deps, _ctx: 1, name="a")
+    unregistered: TaskHandle[Any] = TaskHandle(
+        name="unregistered",
+        task_id="unregistered",
+        logical_id="unregistered",
+        dag=d,
+    )
+
+    with pytest.raises(
+        DagForeignDependencyError,
+        match="was not created by this DAG's registration",
+    ):
+        d.step(lambda _deps, _ctx: 2, name="task", deps=[unregistered])
+
+
 def test_100_character_task_name_is_accepted() -> None:
     captured: dict[str, Any] = {}
     name = "a" * 100

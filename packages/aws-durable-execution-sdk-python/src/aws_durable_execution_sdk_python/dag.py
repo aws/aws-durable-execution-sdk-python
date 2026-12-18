@@ -201,11 +201,7 @@ class DagContext:
         return logical_id, operation_id
 
     def _validate_dependency(self, dep: TaskHandle[Any]) -> None:
-        if (
-            not isinstance(dep, TaskHandle)
-            or dep not in self._handle_set
-            or dep._dag is not self  # noqa: SLF001
-        ):
+        if not isinstance(dep, TaskHandle) or dep not in self._handle_set:
             msg = (
                 f"DAG {self._name!r} task dependency {dep!r} was not created by "
                 "this DAG's registration."
