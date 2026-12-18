@@ -22,6 +22,7 @@ from aws_durable_execution_sdk_python_testing.child_dispatcher import (
     payload_size_bytes,
 )
 from aws_durable_execution_sdk_python_testing.exceptions import (
+    AwsApiException,
     InvalidParameterValueException,
 )
 from aws_durable_execution_sdk_python_testing.execution import Execution
@@ -43,6 +44,43 @@ def _create_test_execution() -> Execution:
     execution = Execution.new(start_input)
     execution.start()
     return execution
+
+
+@pytest.mark.parametrize("value", ["a", "AZ09-_" + "x" * 26])
+def test_valid_sub_type(value):
+    CheckpointValidator.validate_input([_step(1, value)], _create_test_execution())
+
+
+def _step(index, value):
+    return OperationUpdate(
+        operation_id=str(index),
+        operation_type=OperationType.STEP,
+        action=OperationAction.START,
+        sub_type=value,
+    )
+
+
+@pytest.mark.parametrize("value", ["", "x" * 33, "order charge", "café", "x\n"])
+def test_invalid_sub_type(value):
+    with pytest.raises(AwsApiException) as error:
+        CheckpointValidator.validate_input([_step(1, value)], _create_test_execution())
+    assert error.value.http_status_code == 400
+    assert error.value.to_dict()["Type"] == "ValidationException"
+    assert (
+        f"1 validation error detected: Value '{value}' at 'updates.1.member.subType'"
+        in str(error.value)
+    )
+
+
+def test_sub_type_errors_follow_request_order():
+    updates = [_step(1, "ok"), _step(2, "a b"), _step(3, "!")]
+    with pytest.raises(AwsApiException) as error:
+        CheckpointValidator.validate_input(updates, _create_test_execution())
+    pattern = "failed to satisfy constraint: Member must satisfy regular expression pattern: [a-zA-Z0-9-_]+"
+    assert str(error.value) == (
+        f"2 validation errors detected: Value 'a b' at 'updates.2.member.subType' {pattern}; "
+        f"Value '!' at 'updates.3.member.subType' {pattern}"
+    )
 
 
 def test_validate_input_empty_updates():

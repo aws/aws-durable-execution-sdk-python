@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import TYPE_CHECKING, ClassVar
 
 from aws_durable_execution_sdk_python.lambda_service import (
@@ -43,6 +44,7 @@ from aws_durable_execution_sdk_python_testing.child_dispatcher import (
 )
 from aws_durable_execution_sdk_python_testing.exceptions import (
     InvalidParameterValueException,
+    ValidationException,
 )
 
 
@@ -52,6 +54,8 @@ if TYPE_CHECKING:
     from aws_durable_execution_sdk_python_testing.execution import Execution
 
 MAX_ERROR_PAYLOAD_SIZE_BYTES = 1048576
+MAX_SUB_TYPE_LENGTH = 32
+SUB_TYPE_PATTERN = r"[a-zA-Z0-9-_]+"
 
 
 class CheckpointValidator:
@@ -74,11 +78,38 @@ class CheckpointValidator:
         if not updates:
             return
 
+        CheckpointValidator._validate_sub_types(updates)
         CheckpointValidator._validate_conflicting_execution_update(updates)
         CheckpointValidator._validate_parent_id_and_duplicate_id(updates, execution)
 
         for update in updates:
             CheckpointValidator._validate_operation_update(update, execution)
+
+    @staticmethod
+    def _validate_sub_types(updates: list[OperationUpdate]) -> None:
+        errors = []
+        for index, update in enumerate(updates, start=1):
+            value = update.sub_type
+            if value is None:
+                continue
+            if not value:
+                constraint = "have length greater than or equal to 1"
+            elif len(value) > MAX_SUB_TYPE_LENGTH:
+                constraint = f"have length less than or equal to {MAX_SUB_TYPE_LENGTH}"
+            elif not re.fullmatch(SUB_TYPE_PATTERN, value):
+                constraint = f"satisfy regular expression pattern: {SUB_TYPE_PATTERN}"
+            else:
+                continue
+            errors.append(
+                f"Value '{value}' at 'updates.{index}.member.subType' failed to "
+                f"satisfy constraint: Member must {constraint}"
+            )
+        if errors:
+            plural = "s" if len(errors) > 1 else ""
+            message = f"{len(errors)} validation error{plural} detected: " + "; ".join(
+                errors
+            )
+            raise ValidationException(message)
 
     @staticmethod
     def _validate_conflicting_execution_update(updates: list[OperationUpdate]) -> None:
