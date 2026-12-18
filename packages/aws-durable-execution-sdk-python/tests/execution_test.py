@@ -1170,6 +1170,33 @@ def test_durable_execution_returns_pending_when_token_revoked_on_execution_error
     assert result == {"Status": InvocationStatus.PENDING.value}
 
 
+@pytest.mark.parametrize(
+    "failure", [ValueError("handler failed"), SuspendExecution("pause")]
+)
+def test_pending_plugin_error_is_separate_from_service_output(failure):
+    ends = []
+
+    class Recorder(DurableInstrumentationPlugin):
+        def on_invocation_end(self, info):
+            ends.append(info)
+
+    @durable_execution(plugins=[plugin_factory(Recorder())])
+    def handler(event, context):
+        context.state._checkpoint_token_revoked.set()  # noqa: SLF001
+        raise failure
+
+    result = handler(
+        _make_invocation_input(Mock(spec=DurableServiceClient)), _make_lambda_context()
+    )
+    assert result == {"Status": "PENDING"}
+    (end,) = ends
+    assert end.status.value == "PENDING"
+    if isinstance(failure, SuspendExecution):
+        assert end.error is None
+    else:
+        assert end.error == ErrorObject.from_exception(failure)
+
+
 def test_durable_execution_returns_pending_when_token_revoked_on_generic_error():
     """A plain user exception raised after the token is revoked answers PENDING, not FAILED.
 
