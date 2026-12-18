@@ -1,7 +1,7 @@
 """Exercise installed wheels through the public durable handler.
 
 Run with ``hatch run test-wheel-otel:test``. Its installer selects the current
-versions from __about__.py and verifies wheel hashes and installed source bytes.
+core, OTel and testing versions from __about__.py and verifies wheel hashes and installed source bytes.
 """
 
 from __future__ import annotations
