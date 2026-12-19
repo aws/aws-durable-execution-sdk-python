@@ -15,11 +15,13 @@ from aws_durable_execution_sdk_python.execution import (
 )
 
 from aws_durable_execution_sdk_python.lambda_service import (
+    ContextDetails,
     ErrorObject,
     ExecutionDetails,
     Operation,
     OperationStatus,
     OperationType,
+    StepDetails,
 )
 
 from datetime import datetime, UTC
@@ -1391,6 +1393,115 @@ def test_in_process_invoker_pages_oversized_initial_state():
         combined_ids += [op.operation_id for op in ops]
 
     assert combined_ids == op_ids
+
+
+def _context(
+    op_id: str,
+    status: OperationStatus,
+    replay_children: bool = False,
+) -> Operation:
+    return Operation(
+        operation_id=op_id,
+        operation_type=OperationType.CONTEXT,
+        status=status,
+        context_details=ContextDetails(replay_children=replay_children),
+    )
+
+
+@pytest.mark.parametrize(
+    "lambda_wire",
+    [False, True],
+    ids=["in-process", "lambda-wire"],
+)
+def test_invocation_input_pages_replay_state(lambda_wire: bool) -> None:
+    """Both invokers omit the children of a completed context before they
+    paginate, so the pages hold every visible operation exactly once."""
+    execution = _make_execution_with_ops(["before"])
+    execution.operations.append(_context("context", OperationStatus.SUCCEEDED))
+    for op_id in ["child-1", "child-2"]:
+        execution.operations.append(
+            Operation(
+                operation_id=op_id,
+                operation_type=OperationType.STEP,
+                status=OperationStatus.SUCCEEDED,
+                parent_id="context",
+            )
+        )
+    execution.operations.append(
+        Operation(
+            operation_id="after",
+            operation_type=OperationType.STEP,
+            status=OperationStatus.STARTED,
+        )
+    )
+    # Each operation has the floor size of one byte.
+    invoker = (
+        LambdaInvoker(Mock(), max_page_bytes=2)
+        if lambda_wire
+        else InProcessInvoker(Mock(), Mock(), max_page_bytes=2)
+    )
+
+    first_page = invoker.create_invocation_input(execution).initial_execution_state
+
+    assert [op.operation_id for op in first_page.operations] == ["before", "context"]
+    rest, marker = OperationPaginatorState.pin(execution).page(
+        first_page.next_marker, 2
+    )
+    assert [op.operation_id for op in rest] == ["after"]
+    assert marker is None
+
+
+def test_lambda_invoker_sends_replay_children_by_context_status() -> None:
+    """The Lambda invocation payload omits ReplayChildren for a STARTED
+    context and carries an explicit Boolean for a completed one."""
+    started = _context("started", OperationStatus.STARTED, replay_children=True)
+    closed = _context("closed", OperationStatus.SUCCEEDED)
+    retained = _context("retained", OperationStatus.FAILED, replay_children=True)
+    step = Operation(
+        operation_id="step",
+        operation_type=OperationType.STEP,
+        status=OperationStatus.STARTED,
+        step_details=StepDetails(attempt=1),
+    )
+    invocation_input = DurableExecutionInvocationInput(
+        durable_execution_arn="test-arn",
+        checkpoint_token="test-token",  # noqa: S106
+        initial_execution_state=InitialExecutionState(
+            operations=[started, closed, retained, step], next_marker=""
+        ),
+    )
+    client = _stub_success_client()
+
+    LambdaInvoker(client).invoke("test-function", invocation_input)
+
+    client.invoke.assert_called_once()
+    payload = json.loads(client.invoke.call_args.kwargs["Payload"])
+    assert payload["InitialExecutionState"]["Operations"] == [
+        {
+            "Id": "started",
+            "Type": "CONTEXT",
+            "Status": "STARTED",
+            "ContextDetails": {"Result": None},
+        },
+        {
+            "Id": "closed",
+            "Type": "CONTEXT",
+            "Status": "SUCCEEDED",
+            "ContextDetails": {"Result": None, "ReplayChildren": False},
+        },
+        {
+            "Id": "retained",
+            "Type": "CONTEXT",
+            "Status": "FAILED",
+            "ContextDetails": {"Result": None, "ReplayChildren": True},
+        },
+        {
+            "Id": "step",
+            "Type": "STEP",
+            "Status": "STARTED",
+            "StepDetails": {"Attempt": 1},
+        },
+    ]
 
 
 def test_in_process_invoker_single_page_has_empty_marker():

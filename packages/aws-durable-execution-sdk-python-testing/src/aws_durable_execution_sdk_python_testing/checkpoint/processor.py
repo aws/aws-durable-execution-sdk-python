@@ -24,6 +24,9 @@ from aws_durable_execution_sdk_python_testing.clock import RealClock
 from aws_durable_execution_sdk_python_testing.exceptions import (
     InvalidParameterValueException,
 )
+from aws_durable_execution_sdk_python_testing.execution import (
+    OperationPaginatorState,
+)
 from aws_durable_execution_sdk_python_testing.observer import apply_effects
 from aws_durable_execution_sdk_python_testing.token import CheckpointToken
 
@@ -60,8 +63,10 @@ class CheckpointProcessor:
         store: ExecutionStore,
         scheduler: Scheduler,  # noqa: ARG002 — kept for backward-compatible signature
         clock: Clock | None = None,
-    ):
+        max_invocation_page_bytes: int = DEFAULT_MAX_INVOCATION_PAGE_BYTES,
+    ) -> None:
         self._store = store
+        self._max_invocation_page_bytes: int = max_invocation_page_bytes
         self._observers: list[ExecutionObserver] = []
         self._dispatcher = CheckpointRequestDispatcher()
         # The runner's clock, shared with the Executor so stamping uses
@@ -141,21 +146,26 @@ class CheckpointProcessor:
     def get_execution_state(
         self,
         checkpoint_token: str,
-        next_marker: str,  # noqa: ARG002
-        max_items: int = 1000,  # noqa: ARG002
+        next_marker: str,
+        max_items: int = 1000,
     ) -> StateOutput:
-        """Get current execution state.
+        """Return one page of the execution's replay state.
 
-        Returns the full navigable operation list with a null marker.
-        Marker round-tripping and the invocation-state gate are
-        enforced on the HTTP path in :class:`Executor`.
+        Pages the same pinned replay state, with the same byte budget,
+        as the invocation input and the HTTP path in :class:`Executor`,
+        so a marker from a paginated invocation input continues here.
+        The invocation-state gate is enforced on the HTTP path only.
+
+        Raises:
+            InvalidParameterValueException: when the marker does not
+                resolve against the pinned replay state.
         """
         token = CheckpointToken.from_str(checkpoint_token)
-        execution = self._store.load(token.execution_arn)
-        return StateOutput(
-            operations=execution.get_navigable_operations(),
-            next_marker=None,
+        execution: Execution = self._store.load(token.execution_arn)
+        operations, marker = OperationPaginatorState.pin(execution).page(
+            next_marker or None, self._max_invocation_page_bytes, max_items
         )
+        return StateOutput(operations=operations, next_marker=marker)
 
     def pause_execution(self, durable_execution_arn: str) -> None:
         """Experimental; may change or be removed in a future release.

@@ -95,14 +95,21 @@ class OperationProcessor:
         )
 
     def _create_context_details(self, update: OperationUpdate) -> ContextDetails | None:
-        """Create ContextDetails from OperationUpdate."""
+        """Create ContextDetails from OperationUpdate.
+
+        ReplayChildren is the closing choice. It is true only when a SUCCEED
+        or FAIL update explicitly requests true. START never records it.
+        """
+        closes: bool = update.action in {OperationAction.SUCCEED, OperationAction.FAIL}
         return (
             ContextDetails(
                 result=update.payload,
                 error=update.error,
-                replay_children=update.context_options.replay_children
-                if update.context_options
-                else False,
+                replay_children=(
+                    closes
+                    and update.context_options is not None
+                    and update.context_options.replay_children is True
+                ),
             )
             if update.operation_type == OperationType.CONTEXT
             else None

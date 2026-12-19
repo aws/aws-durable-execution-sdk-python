@@ -883,12 +883,13 @@ class OperationPaginatorState:
     One class does three jobs that share a pinned snapshot of the
     execution's operation graph:
 
-    * :meth:`page` — bytes-bounded pagination across the snapshot,
-      used by invocation-input construction and
-      ``GetDurableExecutionState``.
+    * :meth:`page` — bytes-bounded pagination across the snapshot's
+      replay state (:meth:`replay_operations`), used by
+      invocation-input construction and ``GetDurableExecutionState``.
     * :meth:`unseen_operations` — strict ``> handler_seen_seq``
-      delta filter, used by ``checkpoint_execution`` to decide which
-      ops go back to the handler.
+      delta filter over the complete snapshot, used by
+      ``checkpoint_execution`` to decide which ops go back to the
+      handler.
     * :meth:`advance_handler_seen` — monotonic forward update of the
       delivery watermark on the wrapped :class:`Execution`, called
       after a checkpoint response is constructed and its ops are
@@ -922,14 +923,40 @@ class OperationPaginatorState:
         max_size_bytes: int,
         max_items: int | None = None,
     ) -> tuple[list[Operation], str | None]:
-        """Return a page of ops starting after ``marker``, bounded by
-        ``max_size_bytes`` and, when given, ``max_items``. Second element
-        of the tuple is a marker for the next page, or ``None`` when the
-        page fits everything."""
-        start_idx = self._resolve_marker(marker)
-        return self._walk_page(
-            self.snapshot_operations, start_idx, max_size_bytes, max_items
-        )
+        """Return a page of replay state starting after ``marker``,
+        bounded by ``max_size_bytes`` and, when given, ``max_items``.
+        Second element of the tuple is a marker for the next page, or
+        ``None`` when the page fits everything.
+
+        Pages and markers index :meth:`replay_operations`, so every
+        operation of the replay state appears on exactly one page."""
+        operations = self.replay_operations()
+        start_idx = self._resolve_marker(marker, len(operations))
+        return self._walk_page(operations, start_idx, max_size_bytes, max_items)
+
+    def replay_operations(self) -> list[Operation]:
+        """The snapshot's replay state, in stored order.
+
+        Lambda omits the descendants of a completed context whose
+        ReplayChildren is not true from invocation input and
+        GetDurableExecutionState, because the SDK replays such a
+        context from its saved result. An operation is omitted when any
+        stored ancestor is such a context. The walk passes through
+        running contexts, so a STARTED context under a completed one is
+        omitted together with its children. An operation without a
+        stored parent is kept.
+
+        The snapshot itself stays complete: checkpoint deltas, history
+        and inspection still see every operation.
+        """
+        by_id: dict[str | None, Operation] = {
+            op.operation_id: op for op in self.snapshot_operations
+        }
+        return [
+            op
+            for op in self.snapshot_operations
+            if not self._has_omitting_ancestor(op, by_id)
+        ]
 
     def unseen_operations(self) -> list[Operation]:
         """Operations whose ``operation_last_touched_seq`` is strictly
@@ -957,6 +984,31 @@ class OperationPaginatorState:
 
     # --- internals -------------------------------------------------
 
+    def _has_omitting_ancestor(
+        self, op: Operation, by_id: dict[str | None, Operation]
+    ) -> bool:
+        # A checkpoint batch can close a context under a parent that the
+        # same batch started, so stored parents can lead back to an
+        # operation. The walk ends when it returns to an ancestor it has
+        # already passed, and none of those omits its children.
+        passed: set[str] = set()
+        ancestor = by_id.get(op.parent_id)
+        while ancestor is not None and ancestor.operation_id not in passed:
+            if self._omits_children(ancestor):
+                return True
+            passed.add(ancestor.operation_id)
+            ancestor = by_id.get(ancestor.parent_id)
+        return False
+
+    @staticmethod
+    def _omits_children(op: Operation) -> bool:
+        """True for a completed context whose ReplayChildren is not true."""
+        return (
+            op.operation_type is OperationType.CONTEXT
+            and op.status in {OperationStatus.SUCCEEDED, OperationStatus.FAILED}
+            and not (op.context_details and op.context_details.replay_children)
+        )
+
     def _walk_page(
         self,
         ops: list[Operation],
@@ -982,14 +1034,14 @@ class OperationPaginatorState:
         # floor at 1 to guarantee pagination always advances.
         return max(self.execution.operation_size_bytes.get(op.operation_id, 0), 1)
 
-    def _resolve_marker(self, marker: str | None) -> int:
+    def _resolve_marker(self, marker: str | None, operation_count: int) -> int:
         if marker is None:
             return 0
         seq, idx = self._decode_marker(marker)
         if seq != self.pinned_token_sequence:
             msg = "Invalid marker"
             raise InvalidParameterValueException(msg)
-        if idx < 0 or idx > len(self.snapshot_operations):
+        if idx < 0 or idx > operation_count:
             msg = "Invalid marker"
             raise InvalidParameterValueException(msg)
         return idx

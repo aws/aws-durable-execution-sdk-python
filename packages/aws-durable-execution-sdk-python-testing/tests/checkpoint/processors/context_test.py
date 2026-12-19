@@ -5,6 +5,7 @@ from unittest.mock import Mock
 
 import pytest
 from aws_durable_execution_sdk_python.lambda_service import (
+    ContextOptions,
     ErrorObject,
     Operation,
     OperationAction,
@@ -383,3 +384,62 @@ def test_end_timestamp_not_set_for_non_terminal_states():
     result = processor.process(update, None, notifier, execution_arn, datetime.now(UTC))
 
     assert result.end_timestamp is None
+
+
+def _process_context(
+    action: OperationAction, options: ContextOptions | None
+) -> Operation:
+    update = OperationUpdate(
+        operation_id="context-123",
+        operation_type=OperationType.CONTEXT,
+        action=action,
+        payload="payload",
+        context_options=options,
+    )
+    return ContextProcessor().process(
+        update, None, ExecutionNotifier(), "test-arn", datetime.now(UTC)
+    )
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        None,
+        ContextOptions(replay_children=False),
+        ContextOptions(replay_children=True),
+    ],
+    ids=["absent", "false", "true"],
+)
+def test_start_does_not_record_replay_children(
+    options: ContextOptions | None,
+) -> None:
+    """START does not decide child retention, whatever its options say."""
+    operation = _process_context(OperationAction.START, options)
+
+    assert operation.status is OperationStatus.STARTED
+    assert operation.context_details is not None
+    assert operation.context_details.replay_children is False
+    assert "ReplayChildren" not in operation.to_dict()["ContextDetails"]
+
+
+@pytest.mark.parametrize("action", [OperationAction.SUCCEED, OperationAction.FAIL])
+@pytest.mark.parametrize(
+    ("options", "expected"),
+    [
+        (None, False),
+        (ContextOptions(), False),
+        (ContextOptions(replay_children=False), False),
+        (ContextOptions.from_dict({"ReplayChildren": None}), False),
+        (ContextOptions(replay_children=True), True),
+    ],
+    ids=["absent", "default", "false", "null", "true"],
+)
+def test_closing_update_records_replay_children_only_for_explicit_true(
+    action: OperationAction, options: ContextOptions | None, expected: bool
+) -> None:
+    """SUCCEED and FAIL record true only when the update requests true."""
+    operation = _process_context(action, options)
+
+    assert operation.context_details is not None
+    assert operation.context_details.replay_children is expected
+    assert operation.to_dict()["ContextDetails"]["ReplayChildren"] is expected

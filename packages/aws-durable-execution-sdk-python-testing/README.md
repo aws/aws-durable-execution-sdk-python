@@ -12,8 +12,8 @@ Test Python durable functions locally, before you deploy them.
 pip install aws-durable-execution-sdk-python-testing
 ```
 
-Requires Core SDK 3.0.2 or later, which preserves empty errors when saved
-execution state is reloaded.
+Requires Core SDK 3.2.1 or later, which reports a context's `ReplayChildren`
+by its status, as Lambda does.
 
 ## Quick start
 

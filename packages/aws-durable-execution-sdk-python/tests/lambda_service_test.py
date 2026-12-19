@@ -3161,8 +3161,8 @@ def test_operation_to_dict_serializes_context_error_and_replay_children():
     assert context["ReplayChildren"] is True
 
 
-def test_operation_to_dict_omits_absent_context_error_and_replay_children():
-    """Operation.to_dict omits Error and ReplayChildren when they are not set."""
+def test_operation_to_dict_omits_absent_context_error() -> None:
+    """A completed context without an error omits Error and reports false."""
     op = Operation(
         operation_id="ctx-2",
         operation_type=OperationType.CONTEXT,
@@ -3172,7 +3172,61 @@ def test_operation_to_dict_omits_absent_context_error_and_replay_children():
 
     context = op.to_dict()["ContextDetails"]
 
-    assert context == {"Result": '"hello"'}
+    assert context == {"Result": '"hello"', "ReplayChildren": False}
+
+
+def test_started_context_omits_replay_children() -> None:
+    """Lambda reports ReplayChildren only once the context has completed.
+
+    A STARTED context omits the field even when the in-memory value is true.
+    """
+    op = Operation(
+        operation_id="ctx-3",
+        operation_type=OperationType.CONTEXT,
+        status=OperationStatus.STARTED,
+        context_details=ContextDetails(replay_children=True),
+    )
+
+    assert op.to_dict()["ContextDetails"] == {"Result": None}
+    assert op.to_json_dict()["ContextDetails"] == {"Result": None}
+
+
+@pytest.mark.parametrize("status", [OperationStatus.SUCCEEDED, OperationStatus.FAILED])
+@pytest.mark.parametrize("replay_children", [False, True])
+def test_completed_context_reports_explicit_replay_children(
+    status: OperationStatus, replay_children: bool
+) -> None:
+    """A completed context reports ReplayChildren as an explicit Boolean."""
+    op = Operation(
+        operation_id="ctx-4",
+        operation_type=OperationType.CONTEXT,
+        status=status,
+        context_details=ContextDetails(replay_children=replay_children),
+    )
+
+    assert op.to_dict()["ContextDetails"]["ReplayChildren"] is replay_children
+    assert op.to_json_dict()["ContextDetails"]["ReplayChildren"] is replay_children
+
+
+def test_non_context_operation_serialization_is_unchanged() -> None:
+    """The status rule applies to ContextDetails only."""
+    op = Operation(
+        operation_id="step-1",
+        operation_type=OperationType.STEP,
+        status=OperationStatus.SUCCEEDED,
+        parent_id="ctx-4",
+        name="charge",
+        step_details=StepDetails(attempt=1, result='"ok"'),
+    )
+
+    assert op.to_dict() == {
+        "Id": "step-1",
+        "Type": "STEP",
+        "Status": "SUCCEEDED",
+        "ParentId": "ctx-4",
+        "Name": "charge",
+        "StepDetails": {"Attempt": 1, "Result": '"ok"'},
+    }
 
 
 # region subtypes
