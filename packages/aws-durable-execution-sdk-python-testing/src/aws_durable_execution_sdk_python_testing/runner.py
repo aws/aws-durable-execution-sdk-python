@@ -672,6 +672,7 @@ class DurableFunctionTestRunner:
             store=self._store,
             scheduler=self._scheduler,
             clock=self._clock,
+            max_invocation_page_bytes=self._max_invocation_page_bytes,
         )
         self._service_client = InMemoryServiceClient(
             self._checkpoint_processor, self._registry

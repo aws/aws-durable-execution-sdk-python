@@ -10,8 +10,10 @@ checkpoint flow itself.
 from __future__ import annotations
 
 import asyncio
+import json
 import threading
 from datetime import datetime, timedelta, timezone
+from typing import Any
 from unittest.mock import Mock
 
 import pytest
@@ -20,6 +22,7 @@ from aws_durable_execution_sdk_python.execution import (
     InvocationStatus,
 )
 from aws_durable_execution_sdk_python.lambda_service import (
+    ContextOptions,
     ErrorObject,
     Operation as SvcOperation,
     OperationAction,
@@ -31,6 +34,9 @@ from aws_durable_execution_sdk_python.lambda_service import (
     WaitOptions,
 )
 
+from aws_durable_execution_sdk_python_testing.checkpoint.processor import (
+    CheckpointProcessor,
+)
 from aws_durable_execution_sdk_python_testing.exceptions import (
     InvalidParameterValueException,
 )
@@ -39,7 +45,11 @@ from aws_durable_execution_sdk_python_testing.execution import (
     ExecutionStatus,
 )
 from aws_durable_execution_sdk_python_testing.executor import Executor, InvocationState
-from aws_durable_execution_sdk_python_testing.invoker import InvokeResponse
+from aws_durable_execution_sdk_python_testing.invoker import (
+    InProcessInvoker,
+    InvokeResponse,
+    LambdaInvoker,
+)
 from aws_durable_execution_sdk_python_testing.model import StartDurableExecutionInput
 from aws_durable_execution_sdk_python_testing.stores.memory import (
     InMemoryExecutionStore,
@@ -920,6 +930,248 @@ def test_paginated_invocation_input_round_trips_through_get_state():
     # Full state at the pinned sequence, creation order.
     expected_ids = [op.operation_id for op in store.load(arn).operations]
     assert combined_ids == expected_ids
+
+
+# endregion
+# region: replay state omits the descendants of completed contexts
+
+
+def _context_update(
+    op_id: str,
+    action: OperationAction,
+    parent_id: str | None = None,
+    payload: str | None = None,
+    context_options: ContextOptions | None = None,
+) -> OperationUpdate:
+    return OperationUpdate(
+        operation_id=op_id,
+        operation_type=OperationType.CONTEXT,
+        action=action,
+        parent_id=parent_id,
+        name=op_id,
+        payload=payload,
+        context_options=context_options,
+    )
+
+
+def _child_step_update(op_id: str, parent_id: str) -> OperationUpdate:
+    return OperationUpdate(
+        operation_id=op_id,
+        operation_type=OperationType.STEP,
+        action=OperationAction.START,
+        parent_id=parent_id,
+        name=op_id,
+    )
+
+
+# A completed context that does not retain its children, between two
+# top-level steps. Replay state omits "child-1" and "child-2".
+_COMPLETED_CONTEXT_UPDATES: list[OperationUpdate] = [
+    _step_start_update("before"),
+    _context_update("context", OperationAction.START),
+    _child_step_update("child-1", "context"),
+    _child_step_update("child-2", "context"),
+    _context_update("context", OperationAction.SUCCEED),
+    _step_start_update("after"),
+]
+_ALL_IDS: list[str] = ["before", "context", "child-1", "child-2", "after"]
+_REPLAY_IDS: list[str] = ["before", "context", "after"]
+
+
+def _ids(operations: list[SvcOperation]) -> list[str]:
+    return [
+        op.operation_id
+        for op in operations
+        if op.operation_type is not OperationType.EXECUTION
+    ]
+
+
+@pytest.mark.parametrize(
+    ("page_bytes", "max_items", "page_sizes"),
+    [(None, None, [4]), (None, 3, [3, 1]), (2, None, [2, 2]), (None, 1, [1] * 4)],
+    ids=["one-page", "item-bounded", "byte-bounded", "single-items"],
+)
+def test_get_execution_state_pages_replay_state(
+    page_bytes: int | None, max_items: int | None, page_sizes: list[int]
+) -> None:
+    """GetDurableExecutionState filters before it paginates: its item-bounded
+    and byte-bounded pages hold every visible operation exactly once."""
+    executor, _store, execution, token_0 = _make_executor_with_started_execution()
+    arn = execution.durable_execution_arn
+    checkpoint = executor.checkpoint_execution(arn, token_0, _COMPLETED_CONTEXT_UPDATES)
+    if page_bytes is not None:
+        # Each operation here has the floor size of one byte.
+        executor._max_invocation_page_bytes = page_bytes  # noqa: SLF001
+
+    pages: list[list[SvcOperation]] = []
+    marker: str | None = None
+    while True:
+        page = executor.get_execution_state(
+            arn,
+            checkpoint_token=checkpoint.checkpoint_token,
+            marker=marker,
+            max_items=max_items,
+        )
+        pages.append(page.operations)
+        marker = page.next_marker
+        if marker is None:
+            break
+
+    assert [len(page) for page in pages] == page_sizes
+    assert pages[0][0].operation_type is OperationType.EXECUTION
+    assert _ids([op for page in pages for op in page]) == _REPLAY_IDS
+
+
+def test_get_execution_state_rejects_marker_past_replay_state() -> None:
+    """A marker indexes the visible operations, not the stored ones."""
+    executor, store, execution, token_0 = _make_executor_with_started_execution()
+    arn = execution.durable_execution_arn
+    checkpoint = executor.checkpoint_execution(arn, token_0, _COMPLETED_CONTEXT_UPDATES)
+    stored = store.load(arn)
+
+    with pytest.raises(InvalidParameterValueException, match="Invalid marker"):
+        executor.get_execution_state(
+            arn,
+            checkpoint_token=checkpoint.checkpoint_token,
+            marker=f"{stored.token_sequence}:{len(stored.operations)}",
+        )
+
+
+def test_invocation_input_marker_continues_through_both_state_reads() -> None:
+    """The invocation input, the in-process state read and the HTTP state
+    read page one replay state, so a marker from the input continues
+    through either read and yields the remaining visible operations."""
+    store = InMemoryExecutionStore()
+    # Each operation here has the floor size of one byte.
+    processor = CheckpointProcessor(store, Mock(), max_invocation_page_bytes=2)
+    executor = Executor(store, Mock(), Mock(), processor, max_invocation_page_bytes=2)
+    execution = Execution.new(_make_start_input())
+    execution.start()
+    store.save(execution)
+    arn = execution.durable_execution_arn
+    executor._set_invocation_gate(arn, InvocationState.INVOKING)  # noqa: SLF001
+    executor.checkpoint_execution(
+        arn,
+        CheckpointToken(execution_arn=arn, token_sequence=0).to_str(),
+        _COMPLETED_CONTEXT_UPDATES,
+    )
+
+    invocation_input = InProcessInvoker(
+        Mock(), Mock(), max_page_bytes=2
+    ).create_invocation_input(store.load(arn))
+    first_page = invocation_input.initial_execution_state
+    token = invocation_input.checkpoint_token
+    assert len(first_page.operations) == 2
+    assert first_page.next_marker
+
+    in_process: list[SvcOperation] = list(first_page.operations)
+    marker: str | None = first_page.next_marker
+    while marker is not None:
+        state = processor.get_execution_state(token, marker)
+        in_process += state.operations
+        marker = state.next_marker
+
+    over_http: list[SvcOperation] = list(first_page.operations)
+    marker = first_page.next_marker
+    while marker is not None:
+        response = executor.get_execution_state(
+            arn, checkpoint_token=token, marker=marker
+        )
+        over_http += response.operations
+        marker = response.next_marker
+
+    assert _ids(in_process) == _REPLAY_IDS
+    assert in_process == over_http
+
+
+def test_checkpoint_response_history_and_store_keep_omitted_operations() -> None:
+    """The checkpoint response, its idempotent replay, the stored execution
+    and the history keep the children that replay state omits."""
+    executor, store, execution, token_0 = _make_executor_with_started_execution()
+    arn = execution.durable_execution_arn
+
+    checkpoint = executor.checkpoint_execution(
+        arn, token_0, _COMPLETED_CONTEXT_UPDATES, client_token="client"
+    )
+    replayed = executor.checkpoint_execution(
+        arn, token_0, _COMPLETED_CONTEXT_UPDATES, client_token="client"
+    )
+
+    assert checkpoint.new_execution_state is not None
+    assert replayed.new_execution_state is not None
+    assert _ids(checkpoint.new_execution_state.operations) == _ALL_IDS
+    assert _ids(replayed.new_execution_state.operations) == _ALL_IDS
+    assert _ids(store.load(arn).operations) == _ALL_IDS
+    assert _ids(store.load(arn).get_navigable_operations()) == _ALL_IDS
+    assert _ids(store.load(arn).get_assertable_operations()) == _ALL_IDS
+    started_steps = [
+        event.name
+        for event in executor.get_execution_history(arn).events
+        if event.event_type == "StepStarted"
+    ]
+    assert started_steps == ["before", "child-1", "child-2", "after"]
+    state = executor.get_execution_state(
+        arn, checkpoint_token=checkpoint.checkpoint_token
+    )
+    assert _ids(state.operations) == _REPLAY_IDS
+
+
+def test_context_details_match_in_invocation_state_and_checkpoint_responses() -> None:
+    """The Lambda invocation payload, the GetDurableExecutionState response
+    and the checkpoint response report ReplayChildren the same way: absent
+    for a STARTED context, an explicit Boolean for a completed one."""
+    executor, store, execution, token_0 = _make_executor_with_started_execution()
+    arn = execution.durable_execution_arn
+    retain = ContextOptions(replay_children=True)
+    updates = [
+        _context_update("started", OperationAction.START, context_options=retain),
+        _context_update("closed", OperationAction.START),
+        _context_update("closed", OperationAction.FAIL),
+        _context_update("retained", OperationAction.START),
+        _context_update(
+            "retained",
+            OperationAction.SUCCEED,
+            payload="result",
+            context_options=retain,
+        ),
+    ]
+    expected: dict[str, dict[str, str | bool | None]] = {
+        "started": {"Result": None},
+        "closed": {"Result": None, "ReplayChildren": False},
+        "retained": {"Result": "result", "ReplayChildren": True},
+    }
+
+    def context_details(
+        operations: list[dict[str, Any]],
+    ) -> dict[str, dict[str, str | bool | None]]:
+        return {
+            operation["Id"]: operation["ContextDetails"]
+            for operation in operations
+            if operation["Type"] == "CONTEXT"
+        }
+
+    checkpoint = executor.checkpoint_execution(arn, token_0, updates)
+    state = executor.get_execution_state(
+        arn, checkpoint_token=checkpoint.checkpoint_token
+    )
+    client = Mock()
+    client.invoke.return_value = {
+        "StatusCode": 200,
+        "Payload": Mock(read=Mock(return_value=b'{"Status": "PENDING"}')),
+        "ResponseMetadata": {"HTTPHeaders": {}},
+    }
+    invoker = LambdaInvoker(client)
+    invoker.invoke("test-function", invoker.create_invocation_input(store.load(arn)))
+    invocation = json.loads(client.invoke.call_args.kwargs["Payload"])
+
+    assert (
+        context_details(checkpoint.to_dict()["NewExecutionState"]["Operations"])
+        == expected
+    )
+    assert context_details(state.to_dict()["Operations"]) == expected
+    assert (
+        context_details(invocation["InitialExecutionState"]["Operations"]) == expected
+    )
 
 
 # endregion

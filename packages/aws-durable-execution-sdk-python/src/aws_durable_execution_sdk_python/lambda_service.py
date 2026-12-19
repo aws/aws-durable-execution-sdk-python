@@ -984,7 +984,9 @@ class Operation:
             }
             if self.context_details.error:
                 context_dict["Error"] = self.context_details.error.to_dict()
-            if self.context_details.replay_children:
+            # Lambda reports ReplayChildren as an explicit Boolean once the
+            # context closes, and omits it while the context is STARTED.
+            if self.status is not OperationStatus.STARTED:
                 context_dict["ReplayChildren"] = self.context_details.replay_children
             result["ContextDetails"] = context_dict
         if self.step_details:

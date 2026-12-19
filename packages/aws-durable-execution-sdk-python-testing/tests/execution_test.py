@@ -12,6 +12,7 @@ from aws_durable_execution_sdk_python.execution import (
     InvocationStatus,
 )
 from aws_durable_execution_sdk_python.lambda_service import (
+    ContextDetails,
     ErrorObject,
     Operation,
     OperationStatus,
@@ -1626,6 +1627,230 @@ def test_advance_handler_seen_is_monotonic():
 
     paginator.advance_handler_seen(20)
     assert execution.handler_seen_seq == 20
+
+
+def _step_op(
+    op_id: str,
+    parent_id: str | None,
+    status: OperationStatus = OperationStatus.SUCCEEDED,
+) -> Operation:
+    return Operation(
+        operation_id=op_id,
+        operation_type=OperationType.STEP,
+        status=status,
+        parent_id=parent_id,
+    )
+
+
+def _context_op(
+    op_id: str,
+    parent_id: str | None,
+    status: OperationStatus,
+    replay_children: bool = False,
+) -> Operation:
+    return Operation(
+        operation_id=op_id,
+        operation_type=OperationType.CONTEXT,
+        status=status,
+        parent_id=parent_id,
+        context_details=ContextDetails(replay_children=replay_children),
+    )
+
+
+def _pin_operations(operations: list[Operation]) -> OperationPaginatorState:
+    execution = Execution("test-arn", _make_start_input(), list(operations))
+    execution.token_sequence = 3
+    return OperationPaginatorState.pin(execution)
+
+
+def _replay_ids(operations: list[Operation]) -> list[str]:
+    paginator = _pin_operations(operations)
+    return [op.operation_id for op in paginator.replay_operations()]
+
+
+# One operation for each case of the rule that decides which operations
+# Lambda sends as replay state. Each comment states the expected result.
+_REPLAY_TREE: list[Operation] = [
+    # Step with no parent: kept.
+    _step_op("1-step", None),
+    # Running context: kept.
+    _context_op("2-context", None, OperationStatus.STARTED),
+    # Pending step in a running context: kept.
+    _step_op("2.1-step", "2-context", OperationStatus.PENDING),
+    # Step whose parent is not stored: kept.
+    _step_op("3-step", "does-not-exist"),
+    # Failed context without ReplayChildren: kept.
+    _context_op("4-context", None, OperationStatus.FAILED),
+    # ReplayChildren is true, but inside a completed context without it: omitted.
+    _context_op("4.1-context", "4-context", OperationStatus.FAILED, True),
+    # Under an ancestor without ReplayChildren: omitted.
+    _step_op("4.1.1-step", "4.1-context", OperationStatus.FAILED),
+    _step_op("4.1.2-step", "4.1-context", OperationStatus.FAILED),
+    # Succeeded context with ReplayChildren: kept.
+    _context_op("5-context", None, OperationStatus.SUCCEEDED, True),
+    # Completed without ReplayChildren, inside a context with it: kept.
+    _context_op("5.1-context", "5-context", OperationStatus.SUCCEEDED),
+    # Inside a completed context without ReplayChildren: omitted.
+    _step_op("5.1.1-step", "5.1-context"),
+    # Inside a completed context with ReplayChildren: kept.
+    _step_op("5.1-step", "5-context"),
+]
+_REPLAY_TREE_VISIBLE_IDS: list[str] = [
+    "1-step",
+    "2-context",
+    "2.1-step",
+    "3-step",
+    "4-context",
+    "5-context",
+    "5.1-context",
+    "5.1-step",
+]
+
+
+def test_replay_operations_omit_descendants_of_completed_contexts() -> None:
+    """Replay state omits every descendant of a completed context whose
+    ReplayChildren is not true, and keeps stored order."""
+    assert _replay_ids(_REPLAY_TREE) == _REPLAY_TREE_VISIBLE_IDS
+
+
+def test_replay_operations_do_not_depend_on_stored_order() -> None:
+    """Children stored before their parents give the same visible set."""
+    assert _replay_ids(_REPLAY_TREE[::-1]) == _REPLAY_TREE_VISIBLE_IDS[::-1]
+
+
+def test_replay_operations_omit_running_branch_under_completed_context() -> None:
+    """A map or parallel can complete while a branch still runs. The walk
+    passes through the STARTED branch to the completed ancestor, so the
+    branch and everything under it are omitted."""
+    assert _replay_ids(
+        [
+            _context_op("map", None, OperationStatus.SUCCEEDED),
+            _context_op("branch", "map", OperationStatus.STARTED),
+            _step_op("branch-step", "branch", OperationStatus.PENDING),
+            _context_op("inner", "branch", OperationStatus.SUCCEEDED, True),
+            _step_op("inner-step", "inner"),
+        ]
+    ) == ["map"]
+
+
+def test_replay_operations_keep_children_of_running_contexts() -> None:
+    operations = [
+        _context_op("outer", None, OperationStatus.STARTED),
+        _step_op("outer-step", "outer"),
+        _context_op("inner", "outer", OperationStatus.STARTED),
+        _step_op("inner-step", "inner", OperationStatus.STARTED),
+    ]
+
+    assert _replay_ids(operations) == ["outer", "outer-step", "inner", "inner-step"]
+
+
+def test_replay_operations_treat_absent_replay_children_as_false() -> None:
+    """A completed context without ContextDetails omits its children."""
+    assert _replay_ids(
+        [
+            Operation(
+                operation_id="ctx",
+                operation_type=OperationType.CONTEXT,
+                status=OperationStatus.SUCCEEDED,
+            ),
+            _step_op("child", "ctx"),
+        ]
+    ) == ["ctx"]
+
+
+def test_replay_operations_keep_operation_whose_parent_is_not_stored() -> None:
+    assert _replay_ids([_step_op("orphan", "does-not-exist")]) == ["orphan"]
+
+
+def test_replay_operations_keep_children_of_completed_non_context() -> None:
+    """Only a CONTEXT omits its children; any other completed parent keeps them."""
+    assert _replay_ids([_step_op("parent", None), _step_op("child", "parent")]) == [
+        "parent",
+        "child",
+    ]
+
+
+def test_replay_operations_leave_snapshot_and_delta_complete() -> None:
+    """The replay state is a view. The pinned snapshot and the checkpoint
+    delta keep the operations that replay state omits."""
+    paginator = _pin_operations(_REPLAY_TREE)
+    execution = paginator.execution
+    execution.operation_last_touched_seq = {op.operation_id: 1 for op in _REPLAY_TREE}
+
+    paginator.replay_operations()
+
+    assert paginator.snapshot_operations == _REPLAY_TREE
+    assert execution.operations == _REPLAY_TREE
+    assert paginator.unseen_operations() == _REPLAY_TREE
+
+
+@pytest.mark.parametrize(
+    ("max_size_bytes", "max_items"),
+    [(1, None), (3, None), (1_000, 1), (1_000, 3), (1_000, 8), (2, 5)],
+    ids=["1-byte", "3-bytes", "1-item", "3-items", "8-items", "bytes-and-items"],
+)
+def test_paginator_pages_return_each_replay_operation_once(
+    max_size_bytes: int, max_items: int | None
+) -> None:
+    """Filtering happens before pagination: byte-bounded and item-bounded
+    pages together hold every visible operation once, in stored order."""
+    paginator = _pin_operations(_REPLAY_TREE)
+
+    paged_ids: list[str] = []
+    page_count = 0
+    marker: str | None = None
+    while True:
+        operations, marker = paginator.page(marker, max_size_bytes, max_items)
+        paged_ids += [op.operation_id for op in operations]
+        page_count += 1
+        if marker is None:
+            break
+
+    assert paged_ids == _REPLAY_TREE_VISIBLE_IDS
+    # Each operation has the floor size of one byte.
+    page_size = min(max_size_bytes, max_items or len(_REPLAY_TREE_VISIBLE_IDS))
+    assert page_count == -(-len(_REPLAY_TREE_VISIBLE_IDS) // page_size)
+
+
+def test_paginator_page_validates_marker_against_the_replay_state() -> None:
+    """Markers index the visible list, not the complete snapshot. The last
+    valid index is the visible count, which marks the end of the list."""
+    paginator = _pin_operations(_REPLAY_TREE)
+    visible_count = len(_REPLAY_TREE_VISIBLE_IDS)
+    assert visible_count < len(_REPLAY_TREE)
+
+    assert paginator.page(f"3:{visible_count}", max_size_bytes=1_000) == ([], None)
+    with pytest.raises(InvalidParameterValueException, match="Invalid marker"):
+        paginator.page(f"3:{visible_count + 1}", max_size_bytes=1_000)
+
+
+@pytest.mark.parametrize("filesystem", [False, True], ids=["memory", "filesystem"])
+def test_store_keeps_operations_that_replay_state_omits(
+    filesystem: bool,
+    tmp_path: Path,
+) -> None:
+    """A stored execution keeps every operation and each context's
+    ReplayChildren. Both invokers build the same invocation input from the
+    replay state of the reloaded execution."""
+    execution = Execution("test-arn", _make_start_input(), list(_REPLAY_TREE))
+    store: ExecutionStore = (
+        FileSystemExecutionStore.create(tmp_path)
+        if filesystem
+        else InMemoryExecutionStore()
+    )
+    store.save(execution)
+    if filesystem:
+        store = FileSystemExecutionStore.create(tmp_path)
+
+    restored = store.load("test-arn")
+
+    assert restored.operations == _REPLAY_TREE
+    for invoker in [InProcessInvoker(Mock(), Mock()), LambdaInvoker(Mock())]:
+        state = invoker.create_invocation_input(restored).initial_execution_state
+        assert [op.operation_id for op in state.operations] == (
+            _REPLAY_TREE_VISIBLE_IDS
+        )
+        assert state.next_marker == ""
 
 
 # endregion OperationPaginatorState
