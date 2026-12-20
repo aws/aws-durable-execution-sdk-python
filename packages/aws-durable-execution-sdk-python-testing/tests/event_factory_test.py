@@ -8,9 +8,21 @@ from datetime import UTC, datetime
 from unittest.mock import Mock
 
 import pytest
+from aws_durable_execution_sdk_python.config import DistributedMapItemStatus
 from aws_durable_execution_sdk_python.lambda_service import (
     ChainedInvokeOptions,
+    DistributedMapCompletionConfig,
+    DistributedMapDetails,
+    DistributedMapOptions,
+    DistributedMapProcessorConfig,
+    DistributedMapReaderFunctionSourceConfig,
+    DistributedMapResultCollectionConfig,
+    DistributedMapResultCollectionMode,
+    DistributedMapResultItem,
+    DistributedMapSourceConfig,
+    DistributedMapSourceType,
     ErrorObject,
+    Operation,
     OperationStatus,
     OperationType,
     StepDetails,
@@ -21,6 +33,7 @@ from aws_durable_execution_sdk_python.lambda_service import (
 )
 
 from aws_durable_execution_sdk_python_testing.exceptions import (
+    IllegalStateException,
     InvalidParameterValueException,
 )
 from aws_durable_execution_sdk_python_testing.model import (
@@ -2295,3 +2308,564 @@ def test_event_input_factory_redacts_payload_unless_included(include):
 
 
 # endregion error-redaction-tests
+
+
+# region distributed_map
+DMAP_RUN_ARN = "arn-parent/distributed-map-run/abc"
+DMAP_STARTED_AT = datetime(2024, 1, 1, tzinfo=UTC)
+DMAP_ENDED_AT = datetime(2024, 1, 1, 0, 5, tzinfo=UTC)
+DMAP_OPTIONS = DistributedMapOptions(
+    max_concurrency=5,
+    source=DistributedMapSourceConfig.create_inline(['"a"', '"b"', '"ü"'], max_items=3),
+    processor=DistributedMapProcessorConfig(function_name="proc", batch_size=2),
+    completion_config=DistributedMapCompletionConfig(tolerated_failure_count=1),
+    result_collection=DistributedMapResultCollectionConfig(
+        mode=DistributedMapResultCollectionMode.INLINE
+    ),
+    timeout_seconds=300,
+)
+
+
+def _dmap_operation(
+    status: OperationStatus, details: DistributedMapDetails | None
+) -> Operation:
+    return Operation(
+        operation_id="dmap-1",
+        operation_type=OperationType.DISTRIBUTED_MAP,
+        status=status,
+        name="my-map",
+        parent_id="ctx-1",
+        sub_type=OperationSubType.DISTRIBUTED_MAP,
+        start_timestamp=DMAP_STARTED_AT,
+        end_timestamp=DMAP_ENDED_AT if status is not OperationStatus.STARTED else None,
+        distributed_map_details=details,
+    )
+
+
+def _dmap_start_update(
+    options: DistributedMapOptions = DMAP_OPTIONS,
+) -> OperationUpdate:
+    return OperationUpdate(
+        operation_id="dmap-1",
+        operation_type=OperationType.DISTRIBUTED_MAP,
+        sub_type=OperationSubType.DISTRIBUTED_MAP,
+        action=OperationAction.START,
+        name="my-map",
+        parent_id="ctx-1",
+        distributed_map_options=options,
+    )
+
+
+def _dmap_context(
+    operation: Operation,
+    update: OperationUpdate | None = None,
+    include: bool = True,  # noqa: FBT001, FBT002
+) -> EventCreationContext:
+    return EventCreationContext.create(
+        operation=operation,
+        event_id=7,
+        durable_execution_arn="arn-parent",
+        start_input=StartDurableExecutionInput(
+            account_id="123",
+            function_name="test",
+            function_qualifier="$LATEST",
+            execution_name="test",
+            execution_timeout_seconds=300,
+            execution_retention_period_days=7,
+        ),
+        operation_update=update,
+        include_execution_data=include,
+    )
+
+
+def test_create_distributed_map_started_renders_the_start_options():
+    operation = _dmap_operation(
+        OperationStatus.STARTED,
+        DistributedMapDetails(distributed_map_run_arn=DMAP_RUN_ARN),
+    )
+
+    event = Event.create_event_started(_dmap_context(operation, _dmap_start_update()))
+
+    assert event.to_dict() == {
+        "EventType": "DistributedMapStarted",
+        "EventTimestamp": DMAP_STARTED_AT,
+        "EventId": 7,
+        "SubType": "DistributedMap",
+        "Id": "dmap-1",
+        "Name": "my-map",
+        "ParentId": "ctx-1",
+        "DistributedMapStartedDetails": {
+            "DistributedMapRunArn": DMAP_RUN_ARN,
+            "MaxConcurrency": 5,
+            "Source": {
+                "Type": "INLINE",
+                "MaxItemsToRead": 3,
+                "InlineSourceConfig": {
+                    # A list of item bodies.
+                    "Items": {
+                        "Payload": ['"a"', '"b"', '"ü"'],
+                        "Truncated": False,
+                    }
+                },
+            },
+            "Processor": {"FunctionName": "proc", "BatchSize": 2},
+            "CompletionConfig": {"ToleratedFailureCount": 1},
+            "ResultCollection": {"Mode": "INLINE"},
+            "TimeoutSeconds": 300,
+        },
+    }
+
+
+def test_create_distributed_map_started_redacts_customer_data():
+    reader_options = DistributedMapOptions(
+        max_concurrency=1,
+        source=DistributedMapSourceConfig(
+            source_type=DistributedMapSourceType.READER_FUNCTION,
+            reader_config=DistributedMapReaderFunctionSourceConfig(
+                function_name="reader", initial_state='{"page": 0}'
+            ),
+        ),
+        processor=DistributedMapProcessorConfig(function_name="proc"),
+    )
+    operation = _dmap_operation(
+        OperationStatus.STARTED,
+        DistributedMapDetails(distributed_map_run_arn=DMAP_RUN_ARN),
+    )
+
+    redacted = Event.create_distributed_map_event_started(
+        _dmap_context(operation, _dmap_start_update(), include=False)
+    ).to_dict()["DistributedMapStartedDetails"]["Source"]
+    reader_included = Event.create_distributed_map_event_started(
+        _dmap_context(operation, _dmap_start_update(reader_options))
+    ).to_dict()["DistributedMapStartedDetails"]["Source"]
+    reader_redacted = Event.create_distributed_map_event_started(
+        _dmap_context(operation, _dmap_start_update(reader_options), include=False)
+    ).to_dict()["DistributedMapStartedDetails"]["Source"]
+
+    assert redacted["InlineSourceConfig"] == {"Items": {"Truncated": True}}
+    assert reader_included == {
+        "Type": "READER_FUNCTION",
+        "ReaderFunctionSourceConfig": {
+            "FunctionName": "reader",
+            "InitialState": {"Payload": '{"page": 0}', "Truncated": False},
+        },
+    }
+    assert reader_redacted["ReaderFunctionSourceConfig"]["InitialState"] == {
+        "Truncated": True
+    }
+
+
+def test_create_distributed_map_started_requires_the_start_update():
+    operation = _dmap_operation(
+        OperationStatus.STARTED,
+        DistributedMapDetails(distributed_map_run_arn=DMAP_RUN_ARN),
+    )
+
+    with pytest.raises(InvalidParameterValueException, match="START update"):
+        Event.create_distributed_map_event_started(_dmap_context(operation))
+
+
+def test_create_distributed_map_succeeded_has_no_error_or_results():
+    operation = _dmap_operation(
+        OperationStatus.SUCCEEDED,
+        DistributedMapDetails(
+            distributed_map_run_arn=DMAP_RUN_ARN,
+            source_exhausted=True,
+            error=ErrorObject.from_message("ignored"),
+            total_count=3,
+            success_count=2,
+            failure_count=1,
+            results=[],
+        ),
+    )
+
+    event = Event.create_event_terminated(_dmap_context(operation))
+
+    assert event.event_type == "DistributedMapSucceeded"
+    assert event.event_timestamp == DMAP_ENDED_AT
+    assert event.to_dict()["DistributedMapSucceededDetails"] == {
+        "DistributedMapRunArn": DMAP_RUN_ARN,
+        "SourceExhausted": True,
+        "TotalCount": 3,
+        "SuccessCount": 2,
+        "FailureCount": 1,
+    }
+
+
+@pytest.mark.parametrize(
+    ("status", "event_type", "details_key"),
+    [
+        (OperationStatus.FAILED, "DistributedMapFailed", "DistributedMapFailedDetails"),
+        (
+            OperationStatus.TIMED_OUT,
+            "DistributedMapTimedOut",
+            "DistributedMapTimedOutDetails",
+        ),
+        (
+            OperationStatus.STOPPED,
+            "DistributedMapStopped",
+            "DistributedMapStoppedDetails",
+        ),
+    ],
+)
+def test_create_distributed_map_unsuccessful_events_wrap_the_error(
+    status: OperationStatus, event_type: str, details_key: str
+):
+    error = ErrorObject(
+        message=None, type="FAILURE_TOLERANCE_EXCEEDED", data=None, stack_trace=None
+    )
+    operation = _dmap_operation(
+        status,
+        DistributedMapDetails(
+            distributed_map_run_arn=DMAP_RUN_ARN,
+            source_exhausted=False,
+            error=error,
+            total_count=3,
+            success_count=0,
+            failure_count=2,
+            read_count=3,
+        ),
+    )
+
+    included = Event.create_event_terminated(_dmap_context(operation))
+    redacted = Event.create_event_terminated(_dmap_context(operation, include=False))
+
+    assert included.event_type == event_type
+    assert included.to_dict()[details_key] == {
+        "DistributedMapRunArn": DMAP_RUN_ARN,
+        "SourceExhausted": False,
+        "Error": {
+            "Payload": {"ErrorType": "FAILURE_TOLERANCE_EXCEEDED"},
+            "Truncated": False,
+        },
+        "TotalCount": 3,
+        "SuccessCount": 0,
+        "FailureCount": 2,
+        "ReadCount": 3,
+    }
+    assert redacted.to_dict()[details_key]["Error"] == {"Truncated": True}
+
+
+def test_create_distributed_map_failed_before_a_run_exists():
+    operation = _dmap_operation(OperationStatus.FAILED, DistributedMapDetails())
+
+    event = Event.create_distributed_map_event(_dmap_context(operation))
+
+    # With no run there is no ARN, no SourceExhausted, no counts and an empty Error wrapper.
+    assert event.to_dict()["DistributedMapFailedDetails"] == {
+        "Error": {"Truncated": False},
+    }
+
+
+@pytest.mark.parametrize(
+    "status",
+    [
+        OperationStatus.STARTED,
+        OperationStatus.SUCCEEDED,
+        OperationStatus.FAILED,
+        OperationStatus.TIMED_OUT,
+        OperationStatus.STOPPED,
+    ],
+)
+def test_create_distributed_map_event_rejects_missing_details(
+    status: OperationStatus,
+):
+    operation = _dmap_operation(status, None)
+
+    with pytest.raises(IllegalStateException, match="dmap-1 has no details"):
+        Event.create_distributed_map_event(
+            _dmap_context(operation, _dmap_start_update())
+        )
+
+
+def test_create_distributed_map_event_rejects_pending():
+    operation = _dmap_operation(OperationStatus.PENDING, DistributedMapDetails())
+
+    with pytest.raises(InvalidParameterValueException, match="PENDING"):
+        Event.create_distributed_map_event(_dmap_context(operation))
+
+
+# Inline results with one succeeded and one failed item.
+DMAP_RESULTS = [
+    DistributedMapResultItem("item-0", DistributedMapItemStatus.SUCCEEDED, '"a"'),
+    DistributedMapResultItem(
+        "item-1",
+        DistributedMapItemStatus.FAILED,
+        error=ErrorObject(message=None, type="Boom", data=None, stack_trace=None),
+    ),
+]
+DMAP_RESULTS_WIRE = [
+    {"ItemId": "item-0", "Status": "SUCCEEDED", "Output": '"a"'},
+    {"ItemId": "item-1", "Status": "FAILED", "Error": {"ErrorType": "Boom"}},
+]
+DMAP_TERMINAL = [
+    (OperationStatus.SUCCEEDED, "DistributedMapSucceededDetails"),
+    (OperationStatus.FAILED, "DistributedMapFailedDetails"),
+    (OperationStatus.TIMED_OUT, "DistributedMapTimedOutDetails"),
+    (OperationStatus.STOPPED, "DistributedMapStoppedDetails"),
+]
+DMAP_UNSUCCESSFUL = DMAP_TERMINAL[1:]
+
+
+def _dmap_terminal_results(
+    status: OperationStatus,
+    details_key: str,
+    *,
+    results: list[DistributedMapResultItem] | None = DMAP_RESULTS,
+    run_arn: str | None = DMAP_RUN_ARN,
+    update: OperationUpdate | None = None,
+    include: bool = True,
+) -> object:
+    """The Results member of a terminal event, or "absent"."""
+    operation = _dmap_operation(
+        status,
+        DistributedMapDetails(
+            distributed_map_run_arn=run_arn,
+            success_count=1,
+            failure_count=1,
+            read_count=2,
+            results=results,
+        ),
+    )
+    context = _dmap_context(operation, update or _dmap_start_update(), include)
+    return (
+        Event.create_event_terminated(context)
+        .to_dict()[details_key]
+        .get("Results", "absent")
+    )
+
+
+@pytest.mark.parametrize(("status", "details_key"), DMAP_TERMINAL)
+def test_distributed_map_terminal_event_lists_inline_results(
+    status: OperationStatus, details_key: str
+):
+    assert _dmap_terminal_results(status, details_key) == {
+        "Payload": DMAP_RESULTS_WIRE,
+        "Truncated": False,
+    }
+
+
+@pytest.mark.parametrize(("status", "details_key"), DMAP_TERMINAL)
+def test_distributed_map_terminal_event_without_execution_data_truncates_results(
+    status: OperationStatus, details_key: str
+):
+    assert _dmap_terminal_results(status, details_key, include=False) == {
+        "Truncated": True
+    }
+
+
+@pytest.mark.parametrize(("status", "details_key"), DMAP_UNSUCCESSFUL)
+def test_distributed_map_close_with_no_retained_outcome_omits_results(
+    status: OperationStatus, details_key: str
+):
+    assert _dmap_terminal_results(status, details_key, results=None) == "absent"
+
+
+def test_distributed_map_inline_run_with_no_items_lists_no_results():
+    assert _dmap_terminal_results(
+        OperationStatus.SUCCEEDED, "DistributedMapSucceededDetails", results=[]
+    ) == {"Payload": [], "Truncated": False}
+
+
+@pytest.mark.parametrize("include", [True, False])
+def test_distributed_map_failure_before_the_run_exists_omits_results(include: bool):
+    assert (
+        _dmap_terminal_results(
+            OperationStatus.FAILED,
+            "DistributedMapFailedDetails",
+            run_arn=None,
+            include=include,
+        )
+        == "absent"
+    )
+
+
+@pytest.mark.parametrize(
+    "result_collection",
+    [
+        None,
+        DistributedMapResultCollectionConfig(DistributedMapResultCollectionMode.NONE),
+        # A START whose ResultCollection has no Mode.
+        DistributedMapResultCollectionConfig.from_dict({}),
+    ],
+    ids=["no-result-collection", "mode-none", "mode-absent"],
+)
+@pytest.mark.parametrize(("status", "details_key"), DMAP_TERMINAL)
+def test_distributed_map_run_without_inline_mode_omits_results(
+    result_collection: DistributedMapResultCollectionConfig | None,
+    status: OperationStatus,
+    details_key: str,
+):
+    update = _dmap_start_update(
+        replace(DMAP_OPTIONS, result_collection=result_collection)
+    )
+
+    assert _dmap_terminal_results(status, details_key, update=update) == "absent"
+
+
+@pytest.mark.parametrize(("status", "details_key"), DMAP_TERMINAL)
+def test_distributed_map_terminal_event_without_the_start_update_omits_results(
+    status: OperationStatus, details_key: str
+):
+    operation = _dmap_operation(
+        status,
+        DistributedMapDetails(
+            distributed_map_run_arn=DMAP_RUN_ARN, results=DMAP_RESULTS
+        ),
+    )
+
+    event = Event.create_event_terminated(_dmap_context(operation))
+
+    assert "Results" not in event.to_dict()[details_key]
+
+
+@pytest.mark.parametrize(("status", "details_key"), DMAP_TERMINAL)
+def test_distributed_map_terminal_event_restores_results_into_the_details(
+    status: OperationStatus, details_key: str
+):
+    operation = _dmap_operation(
+        status,
+        DistributedMapDetails(
+            distributed_map_run_arn=DMAP_RUN_ARN, results=DMAP_RESULTS
+        ),
+    )
+    event = Event.create_event_terminated(
+        _dmap_context(operation, _dmap_start_update())
+    )
+
+    restored = Event.from_dict(event.to_dict()).get_distributed_map_details()
+
+    assert restored is not None
+    assert restored.results == DMAP_RESULTS
+
+
+# Sample distributed map history events.
+FIXTURE_RUN_ARN = (
+    "arn:aws:lambda:us-east-1:123123123123:function:fn:$LATEST/durable-execution/"
+    "exec1/invoke1/distributed-map-run/fixture-run-failed"
+)
+FIXTURE_OPTIONS = DistributedMapOptions(
+    max_concurrency=5,
+    source=DistributedMapSourceConfig.create_inline(["a", "b", "c"]),
+    processor=DistributedMapProcessorConfig(function_name="dmap-item-processor"),
+)
+FIXTURE_STARTED = {
+    True: {
+        "DistributedMapRunArn": FIXTURE_RUN_ARN,
+        "MaxConcurrency": 5,
+        "Source": {
+            "Type": "INLINE",
+            "InlineSourceConfig": {
+                "Items": {"Payload": ["a", "b", "c"], "Truncated": False}
+            },
+        },
+        "Processor": {"FunctionName": "dmap-item-processor"},
+    },
+    False: {
+        "DistributedMapRunArn": FIXTURE_RUN_ARN,
+        "MaxConcurrency": 5,
+        "Source": {
+            "Type": "INLINE",
+            "InlineSourceConfig": {"Items": {"Truncated": True}},
+        },
+        "Processor": {"FunctionName": "dmap-item-processor"},
+    },
+}
+FIXTURE_FAILED = {
+    True: {
+        "DistributedMapRunArn": FIXTURE_RUN_ARN,
+        "SourceExhausted": True,
+        "Error": {
+            "Payload": {"ErrorType": "FAILURE_TOLERANCE_EXCEEDED"},
+            "Truncated": False,
+        },
+        "TotalCount": 3,
+        "SuccessCount": 0,
+        "FailureCount": 3,
+        "ReadCount": 3,
+    },
+    False: {
+        "DistributedMapRunArn": FIXTURE_RUN_ARN,
+        "SourceExhausted": True,
+        "Error": {"Truncated": True},
+        "TotalCount": 3,
+        "SuccessCount": 0,
+        "FailureCount": 3,
+        "ReadCount": 3,
+    },
+}
+
+
+@pytest.mark.parametrize("include", [True, False])
+def test_distributed_map_events_match_the_run_failed_fixture(include: bool):
+    started = _dmap_operation(
+        OperationStatus.STARTED,
+        DistributedMapDetails(distributed_map_run_arn=FIXTURE_RUN_ARN),
+    )
+    failed = _dmap_operation(
+        OperationStatus.FAILED,
+        DistributedMapDetails(
+            distributed_map_run_arn=FIXTURE_RUN_ARN,
+            source_exhausted=True,
+            error=ErrorObject(
+                message=None,
+                type="FAILURE_TOLERANCE_EXCEEDED",
+                data=None,
+                stack_trace=None,
+            ),
+            total_count=3,
+            success_count=0,
+            failure_count=3,
+            read_count=3,
+        ),
+    )
+    update = _dmap_start_update(FIXTURE_OPTIONS)
+
+    started_event = Event.create_event_started(_dmap_context(started, update, include))
+    failed_event = Event.create_event_terminated(_dmap_context(failed, update, include))
+
+    started_details = started_event.to_dict()["DistributedMapStartedDetails"]
+    failed_details = failed_event.to_dict()["DistributedMapFailedDetails"]
+    assert started_details == FIXTURE_STARTED[include]
+    assert failed_details == FIXTURE_FAILED[include]
+    assert Event.from_dict(started_event.to_dict()) == started_event
+
+
+def _all_dmap_events() -> list[Event]:
+    started = _dmap_operation(
+        OperationStatus.STARTED,
+        DistributedMapDetails(distributed_map_run_arn=DMAP_RUN_ARN),
+    )
+    terminal_details = DistributedMapDetails(
+        distributed_map_run_arn=DMAP_RUN_ARN,
+        source_exhausted=True,
+        error=ErrorObject.from_message("boom"),
+        total_count=2,
+        success_count=1,
+        failure_count=1,
+        results=DMAP_RESULTS,
+    )
+    events = [Event.create_event_started(_dmap_context(started, _dmap_start_update()))]
+    for status in (
+        OperationStatus.SUCCEEDED,
+        OperationStatus.FAILED,
+        OperationStatus.TIMED_OUT,
+        OperationStatus.STOPPED,
+    ):
+        events.append(
+            Event.create_event_terminated(
+                _dmap_context(
+                    _dmap_operation(status, terminal_details), _dmap_start_update()
+                )
+            )
+        )
+    return events
+
+
+@pytest.mark.parametrize("event", _all_dmap_events(), ids=lambda e: e.event_type)
+def test_distributed_map_events_round_trip_through_dict(event: Event):
+    assert Event.from_dict(event.to_dict()) == event
+    assert Event.from_event_with_id(event, 42) == replace(event, event_id=42)
+
+
+# endregion distributed_map

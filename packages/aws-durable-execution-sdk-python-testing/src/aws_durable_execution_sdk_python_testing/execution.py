@@ -15,6 +15,7 @@ from aws_durable_execution_sdk_python.execution import (
 )
 from aws_durable_execution_sdk_python.lambda_service import (
     ChainedInvokeDetails,
+    DistributedMapDetails,
     ErrorObject,
     ExecutionDetails,
     Operation,
@@ -23,6 +24,9 @@ from aws_durable_execution_sdk_python.lambda_service import (
     OperationUpdate,
 )
 
+from aws_durable_execution_sdk_python_testing.function_targets import (
+    payload_size_bytes,
+)
 from aws_durable_execution_sdk_python_testing.clock import real_now
 from aws_durable_execution_sdk_python_testing.exceptions import (
     IllegalStateException,
@@ -50,6 +54,21 @@ _CHAINED_INVOKE_TERMINAL_STATUSES: frozenset[OperationStatus] = frozenset(
         OperationStatus.STOPPED,
     }
 )
+
+# A distributed map ends in the same four statuses as a chained invoke.
+_DISTRIBUTED_MAP_TERMINAL_STATUSES: frozenset[OperationStatus] = (
+    _CHAINED_INVOKE_TERMINAL_STATUSES
+)
+_DISTRIBUTED_MAP_ACTIVE_STATUSES: frozenset[OperationStatus] = frozenset(
+    {OperationStatus.PENDING, OperationStatus.STARTED}
+)
+
+
+def _compact_json_size_bytes(value: Any) -> int:
+    """UTF-8 size of ``value`` serialized as compact JSON."""
+    return payload_size_bytes(
+        json.dumps(value, separators=(",", ":"), ensure_ascii=False)
+    )
 
 
 class ExecutionStatus(Enum):
@@ -158,6 +177,9 @@ class Execution:
         # started for a CHAINED_INVOKE operation; absent for targets
         # that run as a single invocation without their own execution.
         self.chained_invoke_children: dict[str, str] = {}
+        # DISTRIBUTED_MAP operation_id -> when its run was created. The
+        # DistributedMapStarted history event carries this time.
+        self.distributed_map_started_at: dict[str, datetime] = {}
         # The parent execution's ARN when this execution was started by
         # a chained invoke. A child's output is capped at the chained
         # invoke limit, so validation needs to know.
@@ -267,7 +289,7 @@ class Execution:
 
     def to_json_dict(self) -> dict[str, Any]:
         """Serialize execution to JSON-serializable dictionary"""
-        return {
+        result: dict[str, Any] = {
             "DurableExecutionArn": self.durable_execution_arn,
             "StartInput": self.start_input.to_dict(),
             "Operations": [op.to_json_dict() for op in self.operations],
@@ -296,6 +318,14 @@ class Execution:
             "CurrentInvocationId": self.current_invocation_id,
             "PauseState": self._pause_state.value,
         }
+        # Written only when set, so the stored form of an execution without a
+        # run has no DistributedMapStartedAt key.
+        if self.distributed_map_started_at:
+            result["DistributedMapStartedAt"] = {
+                op_id: ts.isoformat()
+                for op_id, ts in self.distributed_map_started_at.items()
+            }
+        return result
 
     @classmethod
     def from_json_dict(cls, data: dict[str, Any]) -> Execution:
@@ -344,6 +374,10 @@ class Execution:
         )
         execution.operation_size_bytes = dict(data.get("OperationSizeBytes", {}))
         execution.chained_invoke_children = dict(data.get("ChainedInvokeChildren", {}))
+        execution.distributed_map_started_at = {
+            op_id: datetime.fromisoformat(ts)
+            for op_id, ts in data.get("DistributedMapStartedAt", {}).items()
+        }
         execution.parent_execution_arn = data.get("ParentExecutionArn")
         execution.region = data.get("Region")
         execution.needs_reinvoke = data.get("NeedsReinvoke", False)
@@ -450,16 +484,23 @@ class Execution:
 
         for operation in execution.operations:
             if (
-                operation.operation_type == OperationType.STEP
-                and operation.status == OperationStatus.PENDING
-            ) or (
-                operation.operation_type
-                in [
-                    OperationType.WAIT,
-                    OperationType.CALLBACK,
-                    OperationType.CHAINED_INVOKE,
-                ]
-                and operation.status == OperationStatus.STARTED
+                (
+                    operation.operation_type == OperationType.STEP
+                    and operation.status == OperationStatus.PENDING
+                )
+                or (
+                    operation.operation_type
+                    in [
+                        OperationType.WAIT,
+                        OperationType.CALLBACK,
+                        OperationType.CHAINED_INVOKE,
+                    ]
+                    and operation.status == OperationStatus.STARTED
+                )
+                or (
+                    operation.operation_type == OperationType.DISTRIBUTED_MAP
+                    and operation.status in _DISTRIBUTED_MAP_ACTIVE_STATUSES
+                )
             ):
                 return True
         return False
@@ -824,6 +865,86 @@ class Execution:
             ) + (len(json.dumps(error.to_dict())) if error is not None else 0)
             return self.operations[index]
 
+    def mark_distributed_map_started(
+        self,
+        operation_id: str,
+        run_arn: str,
+        now: datetime | None = None,
+    ) -> Operation:
+        """Move a PENDING DISTRIBUTED_MAP operation to STARTED once its run exists."""
+        index, operation = self.find_operation(operation_id)
+        self._require_distributed_map(operation)
+        if operation.status is not OperationStatus.PENDING:
+            msg_not_pending: str = (
+                f"Distributed map operation [{operation_id}] is not PENDING"
+            )
+            raise IllegalStateException(msg_not_pending)
+
+        with self._state_lock:
+            self.touch_operation(operation_id)
+            # The start timestamp stays the checkpoint acceptance time.
+            self.operations[index] = replace(
+                operation,
+                status=OperationStatus.STARTED,
+                distributed_map_details=DistributedMapDetails(
+                    distributed_map_run_arn=run_arn
+                ),
+            )
+            self.distributed_map_started_at[operation_id] = (
+                now if now is not None else real_now()
+            )
+            return self.operations[index]
+
+    def complete_distributed_map(
+        self,
+        operation_id: str,
+        status: OperationStatus,
+        details: DistributedMapDetails,
+        now: datetime | None = None,
+    ) -> Operation:
+        """Move an active DISTRIBUTED_MAP operation to a terminal status."""
+        index, operation = self.find_operation(operation_id)
+        self._require_distributed_map(operation)
+
+        if status not in _DISTRIBUTED_MAP_TERMINAL_STATUSES:
+            msg_bad_status: str = (
+                f"Invalid terminal status for distributed map: {status}"
+            )
+            raise IllegalStateException(msg_bad_status)
+        if operation.status not in _DISTRIBUTED_MAP_ACTIVE_STATUSES:
+            msg_not_active: str = (
+                f"Distributed map operation [{operation_id}] is not active"
+            )
+            raise IllegalStateException(msg_not_active)
+
+        stored_arn: str | None = (
+            operation.distributed_map_details.distributed_map_run_arn
+            if operation.distributed_map_details is not None
+            else None
+        )
+        if stored_arn is not None:
+            details = replace(details, distributed_map_run_arn=stored_arn)
+
+        with self._state_lock:
+            self.touch_operation(operation_id)
+            self.operations[index] = replace(
+                operation,
+                status=status,
+                end_timestamp=now if now is not None else real_now(),
+                distributed_map_details=details,
+            )
+            # The paging size of a terminal distributed map is its serialized Error plus its Results.
+            size: int = 0
+            if details.error is not None:
+                size += _compact_json_size_bytes(details.error.to_dict())
+            if details.results is not None:
+                # Measure Results as the {"results": [...]} payload the run delivered.
+                size += _compact_json_size_bytes(
+                    {"results": [item.to_dict() for item in details.results]}
+                )
+            self.operation_size_bytes[operation_id] = size
+            return self.operations[index]
+
     def executed_version(self) -> str:
         """The version this execution runs, as the service reports it."""
         return executed_version(self.start_input.function_qualifier)
@@ -853,6 +974,14 @@ class Execution:
         if operation.operation_type != OperationType.CHAINED_INVOKE:
             msg: str = (
                 f"Expected CHAINED_INVOKE operation, got {operation.operation_type}"
+            )
+            raise IllegalStateException(msg)
+
+    @staticmethod
+    def _require_distributed_map(operation: Operation) -> None:
+        if operation.operation_type != OperationType.DISTRIBUTED_MAP:
+            msg: str = (
+                f"Expected DISTRIBUTED_MAP operation, got {operation.operation_type}"
             )
             raise IllegalStateException(msg)
 

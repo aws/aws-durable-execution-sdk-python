@@ -128,6 +128,63 @@ def test_place_order():
 
 The runner matches a target by name, not by version. An invoke of `child:prod` runs the handler registered as `child:prod` if there is one, and otherwise the one registered as `child`.
 
+### Test distributed maps
+
+The runner runs a `context.distributed_map` call itself. It reads the source, calls the processor with batches of items, applies concurrency, retries, failure tolerance, the item limit and the timeout, and then resumes the parent with the map's summary.
+
+The runner supports inline sources, reader-function sources, plain processors that report a batch outcome or item outcomes, and inline result collection or none. A processor registered as a durable function runs one child durable execution per batch. A processor the runner cannot find fails the map with `ProcessorInvocationFailed`.
+
+Not supported in the local runner:
+
+- S3 sources.
+- S3 destinations.
+- The distributed map run management APIs: `GetDistributedMapRun`, `ListDistributedMapRuns`, `UpdateDistributedMapRun`, `PauseDistributedMapRun`, `ResumeDistributedMapRun` and `StopDistributedMapRun`. Check a map's results through `get_distributed_map`.
+
+A map with an S3 source or an S3 destination is rejected at checkpoint with `InvalidParameterValueException`. S3 needs AWS access, so run the function in AWS with `DurableFunctionCloudTestRunner` to use S3.
+
+Register plain processors and readers with `register_function`. Register durable processors and durable readers with `register_durable_function`. Name a durable reader with a qualifier in the source, for example `DistributedMapSource.reader_function("reader:1")` for a reader registered as `"reader"`. A durable reader named without a qualifier fails the map with `SourceReadFailed`. In each handler, call `process_distributed_map_items`, `process_distributed_map_batch` or `read_distributed_map_page` from the Core SDK and return the result. Read the map's operation with `get_distributed_map`.
+
+```python
+from aws_durable_execution_sdk_python import (
+    DurableContext,
+    durable_execution,
+    process_distributed_map_items,
+)
+from aws_durable_execution_sdk_python.config import (
+    DistributedMapProcessor,
+    DistributedMapResultConfig,
+)
+from aws_durable_execution_sdk_python_testing.runner import DurableFunctionTestRunner
+
+
+def price_item(event: dict, context) -> dict:
+    return process_distributed_map_items(
+        event, lambda item, item_ctx: item["quantity"] * 25
+    )
+
+
+@durable_execution
+def price_order(event: dict, context: DurableContext) -> list:
+    result = context.distributed_map(
+        event["items"],
+        DistributedMapProcessor.report_item_outcomes("price-item"),
+        max_concurrency=4,
+        name="prices",
+        config=DistributedMapResultConfig(),
+    )
+    result.throw_if_error()
+    return result.get_results()
+
+
+def test_price_order():
+    with DurableFunctionTestRunner(handler=price_order) as runner:
+        runner.register_function("price-item", price_item)
+        result = runner.run(input='{"items": [{"quantity": 1}, {"quantity": 2}]}')
+
+    assert result.result == "[25, 50]"
+    assert result.get_distributed_map("prices").success_count == 2
+```
+
 ## Advanced
 
 - `DurableFunctionCloudTestRunner(function_name=..., region=...)` runs a test against a deployed function. It returns the same `DurableFunctionTestResult`.

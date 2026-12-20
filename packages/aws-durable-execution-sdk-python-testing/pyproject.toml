@@ -24,6 +24,7 @@ classifiers = [
 dependencies = [
   "boto3>=1.42.1",
   # Core 3.0.2 preserves empty errors when saved execution state is reloaded.
+  # TODO: raise to the first core SDK release that includes distributed map.
   "aws-durable-execution-sdk-python>=3.0.2",
 ]
 
@@ -67,6 +68,7 @@ dependencies = [
   "pytest",
   "pytest-cov",
   "ruff",
+  # TODO: raise to the first core SDK release that includes distributed map.
   "aws-durable-execution-sdk-python>=3.0.2",
 ]
 
@@ -75,7 +77,11 @@ test = "pytest tests/ -v"
 cov = "pytest --cov-report=term-missing --cov-config=pyproject.toml --cov=src/aws_durable_execution_sdk_python_testing --cov-fail-under=95"
 
 [tool.hatch.envs.types]
-extra-dependencies = ["mypy>=1.0.0", "pytest"]
+extra-dependencies = [
+  "mypy>=1.0.0",
+  "pytest",
+  "aws-durable-execution-sdk-python @ {root:parent:uri}/aws-durable-execution-sdk-python",
+]
 [tool.hatch.envs.types.scripts]
 check = "mypy --install-types --non-interactive {args:src/aws_durable_execution_sdk_python_testing tests}"
 

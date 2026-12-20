@@ -6,7 +6,14 @@ import datetime
 import json
 
 import pytest
+from aws_durable_execution_sdk_python.config import DistributedMapItemStatus
 from aws_durable_execution_sdk_python.lambda_service import (
+    DistributedMapDetails,
+    DistributedMapOptions,
+    DistributedMapProcessorConfig,
+    DistributedMapResultItem,
+    DistributedMapSourceType,
+    ErrorObject,
     OperationStatus,
     OperationSubType,
     OperationType,
@@ -31,11 +38,19 @@ from aws_durable_execution_sdk_python_testing.model import (
     ContextFailedDetails,
     ContextStartedDetails,
     ContextSucceededDetails,
+    DistributedMapFailedDetails,
+    DistributedMapStartedDetails,
+    DistributedMapStartedSourceConfig,
+    DistributedMapStoppedDetails,
+    DistributedMapSucceededDetails,
+    DistributedMapTimedOutDetails,
     ErrorResponse,
     Event,
     EventError,
+    EventInlineItems,
     EventInput,
     EventResult,
+    EventResults,
     Execution,
     ExecutionFailedDetails,
     ExecutionStartedDetails,
@@ -988,6 +1003,82 @@ def test_checkpoint_durable_execution_request_minimal():
     result_data = request_obj.to_dict()
     expected_data = {"DurableExecutionArn": execution_arn, **data}
     assert result_data == expected_data
+
+
+def test_checkpoint_durable_execution_request_distributed_map_options():
+    """Test CheckpointDurableExecutionRequest parses DistributedMapOptions."""
+    execution_arn = (
+        "arn:aws:lambda:us-east-1:123456789012:function:my-function:execution:test"
+    )
+    options = {
+        "MaxConcurrency": 2,
+        "Source": {
+            "Type": "INLINE",
+            "InlineSourceConfig": {"Items": ['"a"', '"b"']},
+        },
+        "Processor": {"FunctionName": "proc"},
+        "CompletionConfig": {"ToleratedFailureCount": 1},
+        "TimeoutSeconds": 60,
+    }
+    data = {
+        "CheckpointToken": "checkpoint-123",
+        "Updates": [
+            {
+                "Id": "map-1",
+                "Type": "DISTRIBUTED_MAP",
+                "Action": "START",
+                "DistributedMapOptions": options,
+            }
+        ],
+    }
+
+    request_obj = CheckpointDurableExecutionRequest.from_dict(data, execution_arn)
+    update = request_obj.updates[0]
+    assert update.operation_type is OperationType.DISTRIBUTED_MAP
+    assert update.distributed_map_options == DistributedMapOptions.from_dict(options)
+    assert update.distributed_map_options.max_concurrency == 2
+    assert update.distributed_map_options.source.inline_source_config.items == [
+        '"a"',
+        '"b"',
+    ]
+    assert update.distributed_map_options.processor.function_name == "proc"
+    assert update.distributed_map_options.completion_config.tolerated_failure_count == 1
+    assert update.distributed_map_options.timeout_seconds == 60
+
+
+def test_checkpoint_durable_execution_request_without_distributed_map_options():
+    """Test CheckpointDurableExecutionRequest leaves absent options as None."""
+    execution_arn = (
+        "arn:aws:lambda:us-east-1:123456789012:function:my-function:execution:test"
+    )
+    data = {
+        "CheckpointToken": "checkpoint-123",
+        "Updates": [{"Id": "map-1", "Type": "DISTRIBUTED_MAP", "Action": "START"}],
+    }
+
+    request_obj = CheckpointDurableExecutionRequest.from_dict(data, execution_arn)
+    assert request_obj.updates[0].distributed_map_options is None
+
+
+def test_checkpoint_durable_execution_request_rejects_malformed_distributed_map_options():
+    """Test malformed DistributedMapOptions fails like other malformed options."""
+    execution_arn = (
+        "arn:aws:lambda:us-east-1:123456789012:function:my-function:execution:test"
+    )
+    data = {
+        "CheckpointToken": "checkpoint-123",
+        "Updates": [
+            {
+                "Id": "map-1",
+                "Type": "DISTRIBUTED_MAP",
+                "Action": "START",
+                "DistributedMapOptions": {"Source": {"Type": "INLINE"}},
+            }
+        ],
+    }
+
+    with pytest.raises(KeyError):
+        CheckpointDurableExecutionRequest.from_dict(data, execution_arn)
 
 
 def test_checkpoint_durable_execution_response_serialization():
@@ -3243,6 +3334,197 @@ def test_events_to_operations_chained_invoke_succeeded():
     assert operations[0].chained_invoke_details.error is None
 
 
+DMAP_RUN_ARN = "arn-parent/distributed-map-run/abc"
+DMAP_ERROR = ErrorObject.from_message("boom")
+
+
+def _dmap_started_event() -> Event:
+    return Event(
+        event_type="DistributedMapStarted",
+        event_timestamp=TIMESTAMP_2023_01_01_00_00,
+        sub_type="DistributedMap",
+        operation_id="dmap-1",
+        name="my-map",
+        parent_id="ctx-1",
+        distributed_map_started_details=DistributedMapStartedDetails(
+            distributed_map_run_arn=DMAP_RUN_ARN,
+            max_concurrency=1,
+            source=DistributedMapStartedSourceConfig(
+                source_type=DistributedMapSourceType.INLINE
+            ),
+            processor=DistributedMapProcessorConfig(function_name="proc"),
+        ),
+    )
+
+
+def _dmap_terminal_event(
+    status: OperationStatus, results: EventResults | None = None
+) -> Event:
+    error = EventError(payload=DMAP_ERROR, truncated=False)
+    return Event(
+        event_type={
+            OperationStatus.SUCCEEDED: "DistributedMapSucceeded",
+            OperationStatus.FAILED: "DistributedMapFailed",
+            OperationStatus.TIMED_OUT: "DistributedMapTimedOut",
+            OperationStatus.STOPPED: "DistributedMapStopped",
+        }[status],
+        event_timestamp=TIMESTAMP_2023_01_01_00_01,
+        sub_type="DistributedMap",
+        operation_id="dmap-1",
+        name="my-map",
+        parent_id="ctx-1",
+        distributed_map_succeeded_details=DistributedMapSucceededDetails(
+            distributed_map_run_arn=DMAP_RUN_ARN,
+            source_exhausted=True,
+            total_count=2,
+            success_count=1,
+            failure_count=1,
+            results=results,
+        )
+        if status is OperationStatus.SUCCEEDED
+        else None,
+        distributed_map_failed_details=DistributedMapFailedDetails(
+            error=error,
+            distributed_map_run_arn=DMAP_RUN_ARN,
+            source_exhausted=True,
+            total_count=2,
+            success_count=1,
+            failure_count=1,
+            results=results,
+        )
+        if status is OperationStatus.FAILED
+        else None,
+        distributed_map_timed_out_details=DistributedMapTimedOutDetails(
+            error=error,
+            distributed_map_run_arn=DMAP_RUN_ARN,
+            source_exhausted=True,
+            total_count=2,
+            success_count=1,
+            failure_count=1,
+            results=results,
+        )
+        if status is OperationStatus.TIMED_OUT
+        else None,
+        distributed_map_stopped_details=DistributedMapStoppedDetails(
+            error=error,
+            distributed_map_run_arn=DMAP_RUN_ARN,
+            source_exhausted=True,
+            total_count=2,
+            success_count=1,
+            failure_count=1,
+            results=results,
+        )
+        if status is OperationStatus.STOPPED
+        else None,
+    )
+
+
+def test_events_to_operations_rebuilds_a_started_distributed_map():
+    (operation,) = events_to_operations([_dmap_started_event()])
+
+    assert operation.operation_type is OperationType.DISTRIBUTED_MAP
+    assert operation.status is OperationStatus.STARTED
+    assert operation.sub_type == OperationSubType.DISTRIBUTED_MAP
+    assert operation.start_timestamp == TIMESTAMP_2023_01_01_00_00
+    assert operation.distributed_map_details == DistributedMapDetails(
+        distributed_map_run_arn=DMAP_RUN_ARN
+    )
+
+
+@pytest.mark.parametrize(
+    "status",
+    [
+        OperationStatus.SUCCEEDED,
+        OperationStatus.FAILED,
+        OperationStatus.TIMED_OUT,
+        OperationStatus.STOPPED,
+    ],
+)
+def test_events_to_operations_rebuilds_a_finished_distributed_map(
+    status: OperationStatus,
+):
+    (operation,) = events_to_operations(
+        [_dmap_started_event(), _dmap_terminal_event(status)]
+    )
+
+    assert operation.status is status
+    assert operation.start_timestamp == TIMESTAMP_2023_01_01_00_00
+    assert operation.end_timestamp == TIMESTAMP_2023_01_01_00_01
+    assert operation.name == "my-map"
+    assert operation.distributed_map_details == DistributedMapDetails(
+        distributed_map_run_arn=DMAP_RUN_ARN,
+        source_exhausted=True,
+        # A succeeded event carries no Error.
+        error=None if status is OperationStatus.SUCCEEDED else DMAP_ERROR,
+        total_count=2,
+        success_count=1,
+        failure_count=1,
+    )
+
+
+@pytest.mark.parametrize("status", [OperationStatus.SUCCEEDED, OperationStatus.FAILED])
+def test_events_to_operations_restores_distributed_map_results(
+    status: OperationStatus,
+):
+    results = [
+        DistributedMapResultItem("item-0", DistributedMapItemStatus.SUCCEEDED, "1"),
+        DistributedMapResultItem(
+            "item-1", DistributedMapItemStatus.FAILED, error=DMAP_ERROR
+        ),
+    ]
+
+    (operation,) = events_to_operations(
+        [
+            _dmap_started_event(),
+            _dmap_terminal_event(status, EventResults(payload=results)),
+        ]
+    )
+
+    assert operation.distributed_map_details is not None
+    assert operation.distributed_map_details.results == results
+
+
+@pytest.mark.parametrize(
+    ("data", "expected"),
+    [
+        (
+            {
+                "Payload": [{"ItemId": "item-0", "Status": "SUCCEEDED"}],
+                "Truncated": False,
+            },
+            EventResults(
+                payload=[
+                    DistributedMapResultItem(
+                        "item-0", DistributedMapItemStatus.SUCCEEDED
+                    )
+                ]
+            ),
+        ),
+        ({"Truncated": True}, EventResults(truncated=True)),
+    ],
+    ids=["listed", "truncated"],
+)
+def test_event_results_round_trip(data: dict, expected: EventResults):
+    assert EventResults.from_dict(data) == expected
+    assert expected.to_dict() == data
+
+
+@pytest.mark.parametrize(
+    ("data", "expected"),
+    [
+        (
+            {"Payload": ['"a"', "1"], "Truncated": False},
+            EventInlineItems(payload=['"a"', "1"]),
+        ),
+        ({"Truncated": True}, EventInlineItems(truncated=True)),
+    ],
+    ids=["listed", "truncated"],
+)
+def test_event_inline_items_round_trip(data: dict, expected: EventInlineItems):
+    assert EventInlineItems.from_dict(data) == expected
+    assert expected.to_dict() == data
+
+
 def test_events_to_operations_skips_invocation_completed():
     """Test events_to_operations skips InvocationCompleted events."""
     invocation_event = Event(
@@ -3744,3 +4026,19 @@ def test_execution_summary_reports_the_execution_identity():
         summary.function_arn
         == "arn:aws:lambda:eu-west-1:210987654321:function:orders:3"
     )
+
+
+def test_positional_event_binds_the_fields_before_the_distributed_map_fields():
+    # The first 31 Event fields end with invocation_completed_details.
+    marker = object()
+    args: list[object] = [
+        "StepStarted",
+        datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC),
+    ]
+    args += [None] * 28
+    args.append(marker)
+
+    event = Event(*args)  # type: ignore[arg-type]
+
+    assert event.invocation_completed_details is marker
+    assert event.distributed_map_started_details is None

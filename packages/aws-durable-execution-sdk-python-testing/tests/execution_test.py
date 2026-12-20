@@ -12,6 +12,9 @@ from aws_durable_execution_sdk_python.execution import (
     InvocationStatus,
 )
 from aws_durable_execution_sdk_python.lambda_service import (
+    DistributedMapDetails,
+    DistributedMapItemStatus,
+    DistributedMapResultItem,
     ErrorObject,
     Operation,
     OperationStatus,
@@ -1931,3 +1934,318 @@ def test_function_arn_falls_back_to_the_default_region_when_none_was_recorded():
     assert execution.region is None
 
     assert execution.function_arn("us-west-2").startswith("arn:aws:lambda:us-west-2:")
+
+
+# region distributed map
+
+
+DMAP_RUN_ARN = "test-arn/distributed-map-run/abc"
+DMAP_START = datetime(2024, 1, 1, tzinfo=timezone.utc)
+DMAP_NOW = datetime(2024, 1, 1, 0, 1, tzinfo=timezone.utc)
+
+
+def _dmap_execution(
+    status: OperationStatus = OperationStatus.PENDING,
+    details: DistributedMapDetails | None = None,
+) -> Execution:
+    return Execution(
+        "test-arn",
+        _make_start_input(),
+        [
+            Operation(
+                operation_id="dmap-1",
+                operation_type=OperationType.DISTRIBUTED_MAP,
+                status=status,
+                start_timestamp=DMAP_START,
+                distributed_map_details=details,
+            )
+        ],
+    )
+
+
+def test_distributed_map_started_at_survives_json_round_trip():
+    execution = _dmap_execution()
+    execution.mark_distributed_map_started("dmap-1", DMAP_RUN_ARN, DMAP_NOW)
+
+    restored = Execution.from_json_dict(execution.to_json_dict())
+
+    assert restored.distributed_map_started_at == {"dmap-1": DMAP_NOW}
+
+
+def test_mark_distributed_map_started_sets_started_and_the_run_arn():
+    execution = _dmap_execution()
+    execution.operation_size_bytes["dmap-1"] = 123
+    seq_before = execution.seq_counter
+
+    operation = execution.mark_distributed_map_started("dmap-1", DMAP_RUN_ARN, DMAP_NOW)
+
+    assert operation.status is OperationStatus.STARTED
+    # The start timestamp stays the checkpoint time. The run time is kept apart.
+    assert operation.start_timestamp == DMAP_START
+    assert execution.distributed_map_started_at == {"dmap-1": DMAP_NOW}
+    assert operation.end_timestamp is None
+    assert operation.distributed_map_details == DistributedMapDetails(
+        distributed_map_run_arn=DMAP_RUN_ARN
+    )
+    assert execution.operations[0] is operation
+    assert execution.seq_counter == seq_before + 1
+    assert execution.operation_last_touched_seq["dmap-1"] == execution.seq_counter
+    assert execution.updated_operation_ids == ["dmap-1"]
+    # STARTED keeps the start-options size recorded at PENDING.
+    assert execution.operation_size_bytes["dmap-1"] == 123
+
+
+@pytest.mark.parametrize(
+    "status",
+    [
+        OperationStatus.STARTED,
+        OperationStatus.SUCCEEDED,
+        OperationStatus.FAILED,
+    ],
+)
+def test_mark_distributed_map_started_requires_pending(status: OperationStatus):
+    execution = _dmap_execution(status)
+
+    with pytest.raises(IllegalStateException, match="is not PENDING"):
+        execution.mark_distributed_map_started("dmap-1", DMAP_RUN_ARN, DMAP_NOW)
+
+
+def test_distributed_map_mutators_reject_another_operation_type():
+    execution = _chained_invoke_execution(OperationStatus.STARTED)
+
+    with pytest.raises(IllegalStateException, match="Expected DISTRIBUTED_MAP"):
+        execution.mark_distributed_map_started("invoke-1", DMAP_RUN_ARN)
+    with pytest.raises(IllegalStateException, match="Expected DISTRIBUTED_MAP"):
+        execution.complete_distributed_map(
+            "invoke-1", OperationStatus.SUCCEEDED, DistributedMapDetails()
+        )
+
+
+@pytest.mark.parametrize(
+    "status",
+    [
+        OperationStatus.SUCCEEDED,
+        OperationStatus.FAILED,
+        OperationStatus.TIMED_OUT,
+        OperationStatus.STOPPED,
+    ],
+)
+def test_complete_distributed_map_from_started(status: OperationStatus):
+    execution = _dmap_execution(
+        OperationStatus.STARTED,
+        DistributedMapDetails(distributed_map_run_arn=DMAP_RUN_ARN),
+    )
+    details = DistributedMapDetails(
+        source_exhausted=True,
+        error=ErrorObject.from_message("boom")
+        if status is not OperationStatus.SUCCEEDED
+        else None,
+        total_count=2,
+        success_count=1,
+        failure_count=1,
+        results=[
+            DistributedMapResultItem(
+                item_id="0", status=DistributedMapItemStatus.SUCCEEDED, output="1"
+            ),
+            DistributedMapResultItem(
+                item_id="1",
+                status=DistributedMapItemStatus.FAILED,
+                error=ErrorObject.from_message("item"),
+            ),
+        ],
+    )
+
+    operation = execution.complete_distributed_map("dmap-1", status, details, DMAP_NOW)
+
+    assert operation.status is status
+    assert operation.start_timestamp == DMAP_START
+    assert operation.end_timestamp == DMAP_NOW
+    # The run ARN stored at run start is kept.
+    assert operation.distributed_map_details == replace(
+        details, distributed_map_run_arn=DMAP_RUN_ARN
+    )
+    assert execution.updated_operation_ids == ["dmap-1"]
+    # Terminal size is the serialized Error plus the Results payload, without IDs, status or counts.
+    error_bytes = (
+        len(b'{"ErrorMessage":"boom"}')
+        if status is not OperationStatus.SUCCEEDED
+        else 0
+    )
+    results_bytes = len(
+        b'{"results":[{"ItemId":"0","Status":"SUCCEEDED","Output":"1"},'
+        b'{"ItemId":"1","Status":"FAILED","Error":{"ErrorMessage":"item"}}]}'
+    )
+    assert execution.operation_size_bytes["dmap-1"] == error_bytes + results_bytes
+
+
+def test_complete_distributed_map_without_error_or_results_has_zero_size():
+    execution = _dmap_execution(
+        OperationStatus.STARTED,
+        DistributedMapDetails(distributed_map_run_arn=DMAP_RUN_ARN),
+    )
+    execution.operation_size_bytes["dmap-1"] = 123
+
+    execution.complete_distributed_map(
+        "dmap-1",
+        OperationStatus.SUCCEEDED,
+        DistributedMapDetails(
+            source_exhausted=True,
+            total_count=3,
+            success_count=3,
+            failure_count=0,
+            read_count=3,
+        ),
+        DMAP_NOW,
+    )
+
+    assert execution.operation_size_bytes["dmap-1"] == 0
+
+
+def test_complete_distributed_map_sizes_results_in_utf8_bytes():
+    execution = _dmap_execution(
+        OperationStatus.STARTED,
+        DistributedMapDetails(distributed_map_run_arn=DMAP_RUN_ARN),
+    )
+
+    execution.complete_distributed_map(
+        "dmap-1",
+        OperationStatus.SUCCEEDED,
+        DistributedMapDetails(
+            results=[
+                DistributedMapResultItem(
+                    item_id="0",
+                    status=DistributedMapItemStatus.SUCCEEDED,
+                    output='"é"',
+                )
+            ],
+        ),
+        DMAP_NOW,
+    )
+
+    assert execution.operation_size_bytes["dmap-1"] == len(
+        '{"results":[{"ItemId":"0","Status":"SUCCEEDED","Output":"\\"é\\""}]}'.encode()
+    )
+
+
+def test_complete_distributed_map_from_pending_has_no_run():
+    execution = _dmap_execution()
+    details = DistributedMapDetails(error=ErrorObject.from_message("no run"))
+
+    operation = execution.complete_distributed_map(
+        "dmap-1", OperationStatus.FAILED, details, DMAP_NOW
+    )
+
+    assert operation.status is OperationStatus.FAILED
+    assert operation.distributed_map_details == details
+    # A start failure has no run results, so only the error is counted.
+    assert execution.operation_size_bytes["dmap-1"] == len(b'{"ErrorMessage":"no run"}')
+
+
+def test_complete_distributed_map_takes_the_run_arn_from_details_when_none_stored():
+    execution = _dmap_execution()
+    details = DistributedMapDetails(
+        distributed_map_run_arn=DMAP_RUN_ARN, source_exhausted=True
+    )
+
+    operation = execution.complete_distributed_map(
+        "dmap-1", OperationStatus.STOPPED, details, DMAP_NOW
+    )
+
+    assert operation.distributed_map_details == details
+
+
+@pytest.mark.parametrize(
+    "status",
+    [
+        OperationStatus.PENDING,
+        OperationStatus.STARTED,
+        OperationStatus.CANCELLED,
+        OperationStatus.READY,
+    ],
+)
+def test_complete_distributed_map_rejects_a_non_terminal_status(
+    status: OperationStatus,
+):
+    execution = _dmap_execution(OperationStatus.STARTED)
+
+    with pytest.raises(IllegalStateException, match="Invalid terminal status"):
+        execution.complete_distributed_map("dmap-1", status, DistributedMapDetails())
+
+
+def test_complete_distributed_map_rejects_a_terminal_operation():
+    execution = _dmap_execution(OperationStatus.SUCCEEDED)
+
+    with pytest.raises(IllegalStateException, match="not active"):
+        execution.complete_distributed_map(
+            "dmap-1", OperationStatus.FAILED, DistributedMapDetails()
+        )
+
+
+@pytest.mark.parametrize(
+    ("status", "pending"),
+    [
+        (OperationStatus.PENDING, True),
+        (OperationStatus.STARTED, True),
+        (OperationStatus.SUCCEEDED, False),
+        (OperationStatus.FAILED, False),
+        (OperationStatus.TIMED_OUT, False),
+        (OperationStatus.STOPPED, False),
+    ],
+)
+def test_has_pending_operations_counts_an_unfinished_distributed_map(
+    status: OperationStatus, pending: bool
+):
+    execution = _dmap_execution(status)
+
+    assert execution.has_pending_operations(execution) is pending
+
+
+def test_distributed_map_operation_round_trips_through_json():
+    execution = _dmap_execution(
+        OperationStatus.STARTED,
+        DistributedMapDetails(distributed_map_run_arn=DMAP_RUN_ARN),
+    )
+    execution.complete_distributed_map(
+        "dmap-1",
+        OperationStatus.SUCCEEDED,
+        DistributedMapDetails(
+            source_exhausted=True,
+            total_count=1,
+            success_count=1,
+            results=[
+                DistributedMapResultItem(
+                    item_id="0", status=DistributedMapItemStatus.SUCCEEDED, output="1"
+                )
+            ],
+        ),
+        DMAP_NOW,
+    )
+
+    restored = Execution.from_json_dict(
+        json.loads(json.dumps(execution.to_json_dict()))
+    )
+
+    assert restored.operations == execution.operations
+    assert restored.operation_size_bytes == execution.operation_size_bytes
+
+
+def test_pending_distributed_map_round_trips_through_json():
+    execution = _dmap_execution()
+
+    restored = Execution.from_json_dict(
+        json.loads(json.dumps(execution.to_json_dict()))
+    )
+
+    assert restored.operations == execution.operations
+
+
+# endregion distributed map
+
+
+def test_an_execution_without_a_run_is_stored_without_distributed_map_started_at():
+    execution = _dmap_execution()
+
+    stored = execution.to_json_dict()
+
+    assert "DistributedMapStartedAt" not in stored
+    assert Execution.from_json_dict(stored).distributed_map_started_at == {}

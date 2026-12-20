@@ -35,6 +35,10 @@ from aws_durable_execution_sdk_python_testing.checkpoint.validators.operations.w
     WaitOperationValidator,
     VALID_ACTIONS_FOR_WAIT,
 )
+from aws_durable_execution_sdk_python_testing.checkpoint.validators.operations.dmap import (
+    VALID_ACTIONS_FOR_DISTRIBUTED_MAP,
+    DistributedMapOperationValidator,
+)
 from aws_durable_execution_sdk_python_testing.child_dispatcher import (
     CHAINED_INVOKE_INPUT_TOO_LARGE_MESSAGE,
     CHILD_EXECUTION_OUTPUT_TOO_LARGE_MESSAGE,
@@ -66,6 +70,7 @@ class CheckpointValidator:
         OperationType.CALLBACK: VALID_ACTIONS_FOR_CALLBACK,
         OperationType.CHAINED_INVOKE: VALID_ACTIONS_FOR_INVOKE,
         OperationType.EXECUTION: VALID_ACTIONS_FOR_EXECUTION,
+        OperationType.DISTRIBUTED_MAP: VALID_ACTIONS_FOR_DISTRIBUTED_MAP,
     }
 
     @staticmethod
@@ -183,6 +188,10 @@ class CheckpointValidator:
                 )
             case OperationType.EXECUTION:
                 ExecutionOperationValidator.validate(update)
+            case OperationType.DISTRIBUTED_MAP:
+                DistributedMapOperationValidator.validate(
+                    current_state, update, execution
+                )
             case _:  # pragma: no cover
                 msg: str = "Invalid operation type."
 

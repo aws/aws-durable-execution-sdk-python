@@ -5,6 +5,9 @@ import json
 import pytest
 from aws_durable_execution_sdk_python.lambda_service import (
     ChainedInvokeOptions,
+    DistributedMapOptions,
+    DistributedMapProcessorConfig,
+    DistributedMapSourceConfig,
     ErrorObject,
     Operation,
     OperationAction,
@@ -838,3 +841,65 @@ def test_validate_invalid_duplicate_step_non_start():
         match="Cannot checkpoint multiple operations with the same ID",
     ):
         CheckpointValidator.validate_input(updates, execution)
+
+
+def _distributed_map_start(
+    operation_id: str = "map-1",
+    error: ErrorObject | None = None,
+) -> OperationUpdate:
+    return OperationUpdate(
+        operation_id=operation_id,
+        operation_type=OperationType.DISTRIBUTED_MAP,
+        action=OperationAction.START,
+        error=error,
+        distributed_map_options=DistributedMapOptions(
+            max_concurrency=2,
+            source=DistributedMapSourceConfig.create_inline(['"a"']),
+            processor=DistributedMapProcessorConfig(function_name="proc"),
+        ),
+    )
+
+
+def test_validate_distributed_map_start_accepted():
+    CheckpointValidator.validate_input(
+        [_distributed_map_start()], _create_test_execution()
+    )
+
+
+def test_distributed_map_field_rules_apply_only_to_distributed_map_updates():
+    update = OperationUpdate(
+        operation_id="step-1",
+        operation_type=OperationType.STEP,
+        action=OperationAction.START,
+        distributed_map_options=DistributedMapOptions(
+            max_concurrency=2,
+            source=DistributedMapSourceConfig.create_inline(["x" * 1_048_577]),
+            processor=DistributedMapProcessorConfig(function_name="proc"),
+        ),
+    )
+    CheckpointValidator.validate_input([update], _create_test_execution())
+
+
+def test_distributed_map_twice_in_one_request_rejected():
+    updates = [_distributed_map_start(), _distributed_map_start()]
+    with pytest.raises(
+        InvalidParameterValueException,
+        match="Cannot checkpoint multiple operations with the same ID",
+    ):
+        CheckpointValidator.validate_input(updates, _create_test_execution())
+
+
+def test_distributed_map_error_bounds_the_whole_update():
+    update = _distributed_map_start(
+        error=ErrorObject(
+            message="x" * MAX_ERROR_PAYLOAD_SIZE_BYTES,
+            type="TestError",
+            data=None,
+            stack_trace=None,
+        )
+    )
+    with pytest.raises(InvalidParameterValueException) as exc:
+        CheckpointValidator.validate_input([update], _create_test_execution())
+    assert exc.value.message == (
+        "Error object size must be less than or equal to 1048576 bytes."
+    )

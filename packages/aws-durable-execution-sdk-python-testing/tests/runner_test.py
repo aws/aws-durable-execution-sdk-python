@@ -10,8 +10,10 @@ from aws_durable_execution_sdk_python.lambda_service import (
     CallbackDetails,
     ChainedInvokeDetails,
     ContextDetails,
+    DistributedMapDetails,
     ExecutionDetails,
     OperationStatus,
+    OperationSubType,
     OperationType,
     StepDetails,
     WaitDetails,
@@ -36,6 +38,7 @@ from aws_durable_execution_sdk_python_testing.runner import (
     OPERATION_FACTORIES,
     CallbackOperation,
     ContextOperation,
+    DistributedMapOperation,
     DurableChildContextTestRunner,
     DurableFunctionCloudTestRunner,
     DurableFunctionTestResult,
@@ -487,9 +490,86 @@ def test_operation_factories_mapping():
         OperationType.WAIT: WaitOperation,
         OperationType.CHAINED_INVOKE: InvokeOperation,
         OperationType.CALLBACK: CallbackOperation,
+        OperationType.DISTRIBUTED_MAP: DistributedMapOperation,
     }
 
     assert expected_types == OPERATION_FACTORIES
+
+
+def test_distributed_map_operation_from_svc_operation():
+    details = DistributedMapDetails(
+        distributed_map_run_arn="arn/distributed-map-run/abc",
+        source_exhausted=True,
+        total_count=2,
+        success_count=2,
+    )
+    start = datetime.datetime(2024, 1, 1, tzinfo=datetime.UTC)
+    end = datetime.datetime(2024, 1, 2, tzinfo=datetime.UTC)
+    svc_op = SvcOperation(
+        operation_id="dmap-id",
+        operation_type=OperationType.DISTRIBUTED_MAP,
+        status=OperationStatus.SUCCEEDED,
+        parent_id="ctx-id",
+        name="my-map",
+        sub_type=OperationSubType.DISTRIBUTED_MAP,
+        start_timestamp=start,
+        end_timestamp=end,
+        distributed_map_details=details,
+    )
+
+    assert create_operation(svc_op) == DistributedMapOperation(
+        operation_id="dmap-id",
+        operation_type=OperationType.DISTRIBUTED_MAP,
+        status=OperationStatus.SUCCEEDED,
+        parent_id="ctx-id",
+        name="my-map",
+        sub_type=OperationSubType.DISTRIBUTED_MAP,
+        start_timestamp=start,
+        end_timestamp=end,
+        distributed_map_run_arn="arn/distributed-map-run/abc",
+        source_exhausted=True,
+        total_count=2,
+        success_count=2,
+        failure_count=None,
+        read_count=None,
+        error=None,
+        results=None,
+    )
+
+
+def test_distributed_map_operation_wrong_type():
+    svc_op = SvcOperation(
+        operation_id="test-id",
+        operation_type=OperationType.STEP,
+        status=OperationStatus.SUCCEEDED,
+    )
+
+    with pytest.raises(
+        InvalidParameterValueException,
+        match="Expected DISTRIBUTED_MAP operation, got OperationType.STEP",
+    ):
+        DistributedMapOperation.from_svc_operation(svc_op)
+
+
+def test_get_distributed_map_from_context_and_result():
+    dmap_op = DistributedMapOperation(
+        operation_id="dmap-id",
+        operation_type=OperationType.DISTRIBUTED_MAP,
+        status=OperationStatus.STARTED,
+        name="my-map",
+    )
+    ctx_op = ContextOperation(
+        operation_id="ctx-id",
+        operation_type=OperationType.CONTEXT,
+        status=OperationStatus.SUCCEEDED,
+        child_operations=[dmap_op],
+    )
+    result = DurableFunctionTestResult(
+        status=InvocationStatus.SUCCEEDED, operations=[dmap_op]
+    )
+
+    assert ctx_op.get_distributed_map("my-map") is dmap_op
+    assert result.get_distributed_map("my-map") is dmap_op
 
 
 def test_create_operation_step():
@@ -2583,3 +2663,21 @@ def test_local_runner_forwards_pause_timeout(
     mock_executor_class.return_value.pause_execution.assert_called_once_with(
         "test-arn", timeout=60 if timeout is None else timeout
     )
+
+
+def test_child_context_runner_passes_a_customer_keyword_named_like_the_caps():
+    # The runner forwards **kwargs to the context function, so it must not
+    # capture local_runner_distributed_map_caps itself.
+    seen: dict[str, object] = {}
+
+    def context_function(**kwargs: object) -> object:
+        seen.update(kwargs)
+        return lambda context: "done"
+
+    with DurableChildContextTestRunner(
+        context_function, local_runner_distributed_map_caps="customer value"
+    ) as runner:
+        result = runner.run(input="{}", execution_timeout=30)
+
+    assert seen == {"local_runner_distributed_map_caps": "customer value"}
+    assert result.status is InvocationStatus.SUCCEEDED
