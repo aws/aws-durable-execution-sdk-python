@@ -16,6 +16,8 @@ each place has one transport factory:
 
 ``decider(endpoint=...)`` sends the request over plain HTTP. Any callable that
 takes a :class:`DeciderRequest` and returns the JSON reply is a transport too.
+:func:`inline_transport` runs a model in this process instead of calling a
+host.
 """
 
 from __future__ import annotations

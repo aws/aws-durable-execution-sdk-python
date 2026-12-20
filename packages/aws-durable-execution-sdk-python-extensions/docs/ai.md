@@ -49,6 +49,8 @@ The AWS transports are:
 
 Each `client` replaces the default boto3 client, for example to set a Region or to pass a test fake.
 
+`inline_transport(model_dir, *, onnx_file=None)` is the in-process transport. It runs a pointer-head model in the function's process with `onnxruntime` and `tokenizers`, so it needs the `inline` extra. See [Inline model](#inline-model).
+
 A custom `DeciderTransport` is a callable that takes a `DeciderRequest` dict (`model`, `state`, `questions`) and returns the model's JSON reply:
 
 ```python
@@ -140,6 +142,7 @@ Every host takes the same request, so only the way the call is sent changes. Pas
 | Amazon SageMaker real-time endpoint | `transport=sagemaker_transport(endpoint_name)` | `InvokeEndpoint` | `sagemaker:InvokeEndpoint` on the endpoint |
 | AWS Lambda function | `transport=lambda_transport(function_name, qualifier=...)` | `Invoke`, with the request as the event | `lambda:InvokeFunction` on the function |
 | Amazon Bedrock AgentCore Runtime | `transport=agentcore_transport(runtime_arn)` | `InvokeAgentRuntime` | `bedrock-agentcore:InvokeAgentRuntime` on the runtime ARN and on `<runtime ARN>/runtime-endpoint/*`, or on the endpoint that `qualifier` names |
+| In the durable function | `transport=inline_transport(model_dir)` | none | none |
 | Anything else | `transport=your_callable` | yours | yours |
 
 The [Strands Decider repository](https://github.com/strands-labs/strands-decider/tree/main/deploy) has CDK stacks that deploy the model to SageMaker and to Lambda.
@@ -148,6 +151,7 @@ The [Strands Decider repository](https://github.com/strands-labs/strands-decider
 from aws_durable_execution_sdk_python_extensions.ai import (
     agentcore_transport,
     decider,
+    inline_transport,
     lambda_transport,
     sagemaker_transport,
 )
@@ -159,6 +163,7 @@ on_agentcore = decider(
         "arn:aws:bedrock-agentcore:us-east-1:123456789012:runtime/strands-decider-abc"
     )
 )
+in_process = decider(transport=inline_transport("/opt/model"))
 on_a_server = decider(
     endpoint="https://decider.example.com/v1/systemone",
     headers={"authorization": f"Bearer {token}"},
@@ -173,6 +178,40 @@ on_a_server = decider(
 - On SageMaker, an HTTP error from the server becomes a `DeciderError` with the server's status.
 - On Lambda, the function fails the invocation when it refuses a request, for example an input that does not fit the window. That becomes a `DeciderError` with status 422. Any other function error becomes a `DeciderError` with no status. `lambda_transport` does not use the function's Function URL. A new execution environment loads the model first, which can take 30 seconds without SnapStart.
 - An endpoint with a user name or password is refused: pass credentials in `headers`. Redirects are not followed, so your headers never reach another server. Errors name the endpoint without its query, because errors are checkpointed. A connection failure or a body that cannot be read, such as a truncated one, becomes a `DeciderError`. It keeps the HTTP status when the server sent one.
+
+### Inline model
+
+`inline_transport(model_dir, *, onnx_file=None)` runs a Strands Decider pointer-head model in the durable function's process. It uses ONNX Runtime on the function's CPU. There is no model server, no network call, and no AWS permission. The transport reads the prompt protocol and model settings from the folder, so it is not tied to one model family.
+
+Install the optional runtime packages in the deployment package:
+
+```console
+pip install "aws-durable-execution-sdk-python-extensions[inline]"
+```
+
+The extra installs `onnxruntime` and `tokenizers` on Python 3.11 to 3.14. On Python 3.15 it installs `tokenizers`, but ONNX Runtime publishes no CPython 3.15 wheel yet. Without the extra, importing `ai` still works, and the first call to `inline_transport` raises `AiError` that names the missing package.
+
+The model is not published by this package, and there is no download helper. Supply a folder with this layout:
+
+```text
+model/
+  strands_decider_config.json
+  tokenizer.json
+  calibration.json
+  pointer-fp32.onnx
+```
+
+- `strands_decider_config.json` names the protocol and the ONNX file. It must have `contract_version` `"1.0.0"` and `head_type` `"pointer"`. `onnx_file` is the ONNX filename, such as `pointer-fp32.onnx`. The optional `onnx_file=` argument of `inline_transport` replaces it.
+- `tokenizer.json` is a `tokenizers` tokenizer. Its post-processor controls special tokens. The transport does not add BOS or EOS, and it sets padding and truncation off once at load. It never truncates a prompt.
+- `calibration.json` holds `max_length`, `temperature`, optional `temperature_by_kind`, and `ordinal_smoothing`. `max_length` and `ordinal_smoothing` fall back to the values in `strands_decider_config.json` when the calibration file does not set them. The final `max_length` fallback is 4096.
+
+The transport encodes the state and each question separately. The state uses the tokenizer's special-token post-processor, and the question does not. The state plus one question must fit `max_length`. A longer prompt raises `DeciderError` with status 422 and no ONNX call. An option line that has no token fully inside its span raises the same status. A multi-question request checks each question with the state on its own.
+
+The first request loads one tokenizer and one ONNX session. The process caches them by model folder and ONNX filename, and concurrent first calls share one initialization. Later calls reuse them, and ONNX inference can run concurrently. The session keeps the model in memory for the life of the process. Set the function's memory for the model file plus ONNX Runtime overhead. The first request also pays the model load time, so a durable function with a cold start can take longer on that request.
+
+For deployment, the native wheels and the model file both count toward the Lambda 250 MB unzipped limit for a `.zip` deployment package, including layers. Keep only the Linux binaries for the function's architecture, or use a container image. A container image also avoids the 250 MB limit for a large model. A 270M-parameter fp32 model is about 1.1 GB before runtime overhead, so use a quantized export or a container image for a model that size. Measure the package before choosing a layer.
+
+The transport adds no retry policy. The step's retry strategy sees `DeciderError`, so a custom strategy can stop on status 422.
 
 ## `llm()`
 
@@ -236,6 +275,7 @@ The operations do not check their arguments before the step. The step sends them
 |---|---|
 | All | `input` is a string, `None`, or a value that `json.dumps` can encode. The step serializes it once. An input that cannot be encoded fails the step with `StepError`. |
 | `decider()` operations | The model reads the input and each question, with its choices, in one context window: 4,096 tokens for Strands Decider 2B. A request that does not fit fails with `DeciderError` and status 422. Shorten the input before the call. |
+| `decider()` with `inline_transport` | The state plus each question must fit `max_length` from the model folder. The transport does not truncate. A longer prompt or an option line with no token raises `DeciderError` with status 422. |
 | `classify` | Strands Decider accepts 2 to 255 choices. The reply matches a choice after trimming whitespace and ignoring case, so give choices that differ that way. The model always picks one, so add a choice such as `"other"` when none may fit. |
 | `label` | Each choice is one yes-or-no question, so each adds time. |
 | `score` | Strands Decider accepts 2 to 10 entries, from lowest to highest. |
@@ -255,8 +295,9 @@ Every error class extends `AiError`, which extends the SDK's `DurableOperationEr
 
 | Error | When |
 |---|---|
-| `DeciderError` | With `endpoint`, the decision model cannot be reached, its body cannot be read, or it answers with an HTTP error. With an AWS transport, the model host reports an error: a SageMaker `ModelError`, an AgentCore Runtime HTTP error, or a Lambda function error. A refused input is status 422. `status` is the HTTP status, or `None` when there is none. A failed boto3 call itself, such as a connection error or access denied, is not converted and raises `StepError`. |
+| `DeciderError` | With `endpoint`, the decision model cannot be reached, its body cannot be read, or it answers with an HTTP error. With an AWS transport, the model host reports an error: a SageMaker `ModelError`, an AgentCore Runtime HTTP error, or a Lambda function error. With `inline_transport`, the prompt is over the model's `max_length`, or an option line has no token. A refused input is status 422. `status` is the HTTP status, or `None` when there is none. A failed boto3 call itself, such as a connection error or access denied, is not converted and raises `StepError`. |
 | `DeciderInvalidResponseError` | The decision model's reply is not JSON, has no answers, has the wrong type, has a number that is not finite, has a probability outside 0 to 1 or a score outside the scale (by more than 0.01), or names a choice that is not one of the options |
+| `AiError` | With `inline_transport`, an optional runtime package is missing. The message names the package. Install the `inline` extra. |
 | `LlmMaxTokensError` | The `ask` reply stops at `max_tokens`. A retry with the same limit stops at the same place. |
 | `LlmStoppedError` | The `ask` reply stops for another reason, such as a guardrail that intervened, or has no stop reason (`stop_reason=None`). `stop_reason` says why, or is `None` when the reply had none. |
 
@@ -269,8 +310,11 @@ The step uses the handler's `default_retry_strategy`, or the SDK's default step 
 | `ask` with `bedrock_transport()` (the default) | `bedrock:InvokeModel` on the model, and on the inference profile when the model ID names one. A guardrail also needs `bedrock:ApplyGuardrail`. |
 | `ask` with your own transport | No AWS permission, beyond what your transport calls |
 | `decider()` with an AWS transport | The permission in the [Where the model runs](#where-the-model-runs) table |
+| `decider()` with `inline_transport` | None |
 | `decider()` with `endpoint` or your own transport | No AWS permission |
 
 ## Testing
 
 Pass a callable as `transport` to `decider()` or `llm()`, or a fake client as `client=` to an AWS transport or to the `BedrockConfig` of `bedrock_transport()`. The local test runner then runs a handler without AWS credentials or a model server.
+
+The inline transport tests use a small synthetic ONNX model and tokenizer in `tests/ai/inline_fixture/`. `inline_fixture_test.py` checks their SHA-256 hashes against the shared `SHA256SUMS`. `inline_test.py` compares every answer, token id, option index, logit, and probability with the fixture, and checks caching, thread safety, multi-question labels, 422 errors, and calibration precedence. `inline_missing_test.py` checks the missing-package errors.

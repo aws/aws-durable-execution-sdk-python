@@ -18,7 +18,11 @@ All operations checkpoint their results. A replay returns the saved result witho
 pip install aws-durable-execution-sdk-python-extensions
 ```
 
-The package needs `aws-durable-execution-sdk-python` 3.0.0 or later, below 4. It depends on `boto3` 1.43.35 or later, which has the `lambda-microvms` and `bedrock-agentcore` clients. Every feature uses boto3, so no feature needs another package in the durable function.
+The package needs `aws-durable-execution-sdk-python` 3.0.0 or later, below 4. It depends on `boto3` 1.43.35 or later, which has the `lambda-microvms` and `bedrock-agentcore` clients. Every feature uses boto3, so no feature needs another package in the durable function. The one exception is the inline decider transport, which needs ONNX Runtime and `tokenizers`:
+
+```console
+pip install "aws-durable-execution-sdk-python-extensions[inline]"
+```
 
 | Feature | AWS permissions |
 |---|---|
@@ -26,6 +30,7 @@ The package needs `aws-durable-execution-sdk-python` 3.0.0 or later, below 4. It
 | AgentCore Runtime | `bedrock-agentcore:InvokeAgentRuntime` and `bedrock-agentcore:StopRuntimeSession`. See the [AgentCore permissions](https://github.com/aws/aws-durable-execution-sdk-python/blob/main/packages/aws-durable-execution-sdk-python-extensions/docs/agentcore.md#permissions). |
 | `llm()` with `bedrock_transport()` | `bedrock:InvokeModel`, and `bedrock:ApplyGuardrail` with a guardrail. See the [AI permissions](https://github.com/aws/aws-durable-execution-sdk-python/blob/main/packages/aws-durable-execution-sdk-python-extensions/docs/ai.md#permissions). |
 | `decider()` with an AWS transport | The permission of the transport that you use. See the [`decider()` hosts](https://github.com/aws/aws-durable-execution-sdk-python/blob/main/packages/aws-durable-execution-sdk-python-extensions/docs/ai.md#where-the-model-runs). |
+| `decider()` with `inline_transport` | None. |
 
 The code in a MicroVM or an agent runtime uses [`aws-durable-execution-sdk-python-compute-worker`](https://github.com/aws/aws-durable-execution-sdk-python/tree/main/packages/aws-durable-execution-sdk-python-compute-worker). Install it in that image or deployment package.
 
@@ -143,7 +148,7 @@ def handler(ticket: dict, context: DurableContext) -> dict:
     return {"team": team, "summary": summary}
 ```
 
-The decision model can run on any HTTP server, SageMaker, Lambda, or AgentCore Runtime. `llm()` uses Amazon Bedrock by default and accepts a custom transport for any other model host.
+The decision model can run on any HTTP server, SageMaker, Lambda, AgentCore Runtime, or in the same function. `inline_transport("/opt/model")` runs a pointer-head ONNX model with no model server and no AWS permission. It needs the `inline` extra, a model folder with `strands_decider_config.json`, `tokenizer.json`, `calibration.json`, and the ONNX file. The state plus each question must fit the folder's `max_length`; the transport never truncates. A layer or zip must fit the Lambda 250 MB unzipped limit, so use a container image for a large model. The first request loads one tokenizer and one ONNX session, and the process keeps them in memory.
 
 The [AI operations guide](https://github.com/aws/aws-durable-execution-sdk-python/blob/main/packages/aws-durable-execution-sdk-python-extensions/docs/ai.md) covers every operation, host, config option, transport, limit, error, permission, and testing approach.
 
