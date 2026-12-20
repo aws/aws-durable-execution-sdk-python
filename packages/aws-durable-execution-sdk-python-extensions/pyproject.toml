@@ -38,8 +38,8 @@ dependencies = [
 [project.optional-dependencies]
 # onnxruntime publishes no CPython 3.15 wheels yet, so the extra installs it on
 # 3.11 to 3.14. tokenizers uses the abi3 wheel and installs on 3.15 too. The
-# imports stay lazy, so the package works without the extra until
-# inline_transport() is called.
+# imports stay lazy, so the package works without the extra until the first
+# request through the transport.
 inline = [
   "onnxruntime>=1.31.1,<2; python_version<'3.15'",
   "tokenizers>=0.23.3,<0.24",

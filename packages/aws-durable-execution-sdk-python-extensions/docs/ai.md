@@ -189,7 +189,7 @@ Install the optional runtime packages in the deployment package:
 pip install "aws-durable-execution-sdk-python-extensions[inline]"
 ```
 
-The extra installs `onnxruntime` and `tokenizers` on Python 3.11 to 3.14. On Python 3.15 it installs `tokenizers`, but ONNX Runtime publishes no CPython 3.15 wheel yet. Without the extra, importing `ai` still works, and the first call to `inline_transport` raises `AiError` that names the missing package.
+The extra installs `onnxruntime` and `tokenizers` on Python 3.11 to 3.14. On Python 3.15 it installs `tokenizers`, but ONNX Runtime publishes no CPython 3.15 wheel yet. Without the extra, importing `ai` still works. Calling `inline_transport(model_dir)` returns a transport, and the first request through it raises `AiError` that names the missing package.
 
 The model is not published by this package, and there is no download helper. Supply a folder with this layout:
 
