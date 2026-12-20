@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -216,6 +217,50 @@ def test_one_runtime_is_cached_per_model_dir_and_onnx_file(
 
         assert first(REQUEST) == second(REQUEST) == explicit(REQUEST)
         assert loads == [(str(MODEL_DIR), "pointer-fp32.onnx")]
+    finally:
+        inline_module._clear_inline_cache()
+
+
+def test_symlink_model_dir_shares_one_runtime_per_onnx_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    model_dir = tmp_path / "model"
+    model_dir.mkdir()
+    for name in (
+        "strands_decider_config.json",
+        "calibration.json",
+        "tokenizer.json",
+        "pointer-fp32.onnx",
+    ):
+        (model_dir / name).symlink_to(MODEL_DIR / name)
+    (model_dir / "other.onnx").symlink_to(MODEL_DIR / "pointer-fp32.onnx")
+    alias = tmp_path / "model-alias"
+    alias.symlink_to(model_dir, target_is_directory=True)
+
+    loads: list[tuple[str, str]] = []
+    real_load = inline_module._load_runtime
+
+    def counting_load(model_dir: str, settings: Any) -> Any:
+        loads.append((model_dir, settings.onnx_file))
+        return real_load(model_dir, settings)
+
+    monkeypatch.setattr(inline_module, "_load_runtime", counting_load)
+    inline_module._clear_inline_cache()
+    try:
+        real_transport = inline_transport(model_dir)
+        alias_transport = inline_transport(alias)
+
+        assert real_transport(REQUEST) == alias_transport(REQUEST)
+        canonical = os.path.realpath(model_dir)
+        assert loads == [(canonical, "pointer-fp32.onnx")]
+
+        inline_module._runtime_for(str(model_dir), "other.onnx")
+
+        assert loads == [
+            (canonical, "pointer-fp32.onnx"),
+            (canonical, "other.onnx"),
+        ]
+        assert len(inline_module._RUNTIMES) == 2
     finally:
         inline_module._clear_inline_cache()
 

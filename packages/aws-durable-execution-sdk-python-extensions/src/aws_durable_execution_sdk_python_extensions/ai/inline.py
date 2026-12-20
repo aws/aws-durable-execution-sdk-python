@@ -188,6 +188,8 @@ def _load_runtime(model_dir: str, settings: _Settings) -> _Runtime:
 
 
 def _runtime_for(model_dir: str, onnx_file: str | None) -> _Runtime:
+    # A symlink and its target are one model folder, so they share one runtime.
+    model_dir = os.path.realpath(model_dir)
     settings = _settings(model_dir, onnx_file)
     key = (model_dir, settings.onnx_file)
     with _RUNTIMES_LOCK:
