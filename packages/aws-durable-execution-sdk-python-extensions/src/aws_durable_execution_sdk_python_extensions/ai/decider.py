@@ -359,7 +359,8 @@ def decider(
        ``endpoint`` and ``headers`` are not used. Use
        :func:`agentcore_transport`, :func:`sagemaker_transport`, or
        :func:`lambda_transport` for a model on AWS. They sign the call with
-       the function's credentials. Write your own transport for any other
+       the function's credentials. Use :func:`inline_transport` for a model
+       that runs in this process. Write your own transport for any other
        host.
     2. ``endpoint``: the URL of its ``POST /v1/systemone`` route. The default
        is the ``STRANDS_DECIDER_ENDPOINT`` environment variable.

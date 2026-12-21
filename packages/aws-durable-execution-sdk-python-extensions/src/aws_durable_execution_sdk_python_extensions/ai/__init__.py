@@ -15,6 +15,7 @@ The exports match ``@aws/durable-execution-sdk-js-extensions/ai``:
   is :func:`bedrock_transport`.
 - :func:`agentcore_transport`, :func:`sagemaker_transport`, and
   :func:`lambda_transport` reach a Strands Decider on AWS.
+- :func:`inline_transport` runs a pointer-head model in the function's process.
 """
 
 from aws_durable_execution_sdk_python_extensions.ai.decider import Decider, decider
@@ -25,6 +26,7 @@ from aws_durable_execution_sdk_python_extensions.ai.errors import (
     LlmMaxTokensError,
     LlmStoppedError,
 )
+from aws_durable_execution_sdk_python_extensions.ai.inline import inline_transport
 from aws_durable_execution_sdk_python_extensions.ai.llm import (
     DEFAULT_LLM_MODEL_ID,
     BedrockConfig,
@@ -66,6 +68,7 @@ __all__ = [
     "agentcore_transport",
     "bedrock_transport",
     "decider",
+    "inline_transport",
     "lambda_transport",
     "llm",
     "sagemaker_transport",
