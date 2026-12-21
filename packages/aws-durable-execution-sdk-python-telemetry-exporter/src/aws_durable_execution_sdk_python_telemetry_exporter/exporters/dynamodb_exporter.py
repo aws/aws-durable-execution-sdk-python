@@ -78,19 +78,35 @@ class DynamoDBExporter:
         """Return the DynamoDB item size of the item written for ``rendered``.
 
         ``None`` when a string has no UTF-8 encoding (a lone surrogate).
+
+        ``export`` takes the key values from the record, which this hook does
+        not receive. It reads them from ``rendered``, where ``render`` copies
+        them unchanged. A subclass whose ``render`` leaves out
+        ``executionArn`` or ``emittedAt`` still has its records measured and
+        written, but the missing key values count as empty strings, so the
+        size is short by their length. Such a subclass, or one that changes
+        the item ``export`` writes in another way, should define its own
+        ``measure``.
         """
         try:
+            item = self._item(
+                rendered,
+                rendered.get("executionArn", ""),
+                rendered.get("emittedAt", ""),
+            )
             return sum(
-                _utf8_size(name) + _value_size(value)
-                for name, value in self._item(rendered).items()
+                _utf8_size(name) + _value_size(value) for name, value in item.items()
             )
         except UnicodeEncodeError:
             return None
 
     def export(self, record: dict[str, Any]) -> None:
-        self._client.put_item(
-            TableName=self.table_name, Item=self._item(self.render(record))
+        item = self._item(
+            self.render(record),
+            record["executionArn"],
+            record["emittedAt"] if self.sort_key else None,
         )
+        self._client.put_item(TableName=self.table_name, Item=item)
 
     def flush(self) -> None:
         return None
@@ -117,11 +133,13 @@ class DynamoDBExporter:
             return text
         return decimal.Decimal(text)
 
-    def _item(self, rendered: dict[str, Any]) -> dict[str, Any]:
+    def _item(
+        self, rendered: dict[str, Any], execution_arn: Any, emitted_at: Any
+    ) -> dict[str, Any]:
         item = dict(rendered)
-        item[self.partition_key] = rendered["executionArn"]
+        item[self.partition_key] = execution_arn
         if self.sort_key:
-            item[self.sort_key] = rendered["emittedAt"]
+            item[self.sort_key] = emitted_at
         return self._marshal(item)
 
     def _marshal(self, item: dict[str, Any]) -> dict[str, Any]:
