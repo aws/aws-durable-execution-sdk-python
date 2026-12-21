@@ -31,7 +31,7 @@ from aws_durable_execution_sdk_python.lambda_service import (
 
 from aws_durable_execution_sdk_python_testing.checkpoint.core import CheckpointCore
 from aws_durable_execution_sdk_python_testing.checkpoint.processor import (
-    DEFAULT_MAX_INVOCATION_PAGE_BYTES,
+    MAX_STATE_PAGE_BYTES,
 )
 from aws_durable_execution_sdk_python_testing.child_dispatcher import (
     CHILD_EXECUTION_OUTPUT_TOO_LARGE_MESSAGE,
@@ -136,10 +136,6 @@ class Executor(ExecutionObserver):
     # consecutive attempts.
     MAX_CONSECUTIVE_INVALID_PENDING_ATTEMPTS: int = 3
     RETRY_BACKOFF_SECONDS: int = 5
-    # GetDurableExecutionState page-count bounds, mirroring the service
-    # (default 100, hard cap 1000 operations per page).
-    DEFAULT_STATE_PAGE_MAX_ITEMS: int = 100
-    MAX_STATE_PAGE_MAX_ITEMS: int = 1000
 
     def __init__(
         self,
@@ -147,7 +143,6 @@ class Executor(ExecutionObserver):
         scheduler: Scheduler,
         invoker: Invoker,
         checkpoint_processor: CheckpointProcessor,
-        max_invocation_page_bytes: int | None = None,
         invocation_timeout_seconds: int = 900,
         registry: ExecutionRegistry | None = None,
         clock: Clock | None = None,
@@ -171,11 +166,6 @@ class Executor(ExecutionObserver):
             chained_invoke_preflight=self.preflight_chained_invoke
         )
         self._child_dispatcher = child_dispatcher
-        self._max_invocation_page_bytes = (
-            max_invocation_page_bytes
-            if max_invocation_page_bytes is not None
-            else DEFAULT_MAX_INVOCATION_PAGE_BYTES
-        )
         # Guards the pending-wakeup map below so concurrent callers
         # re-arming the earliest-pending timer can't leak a Future
         # into the dict.
@@ -590,15 +580,14 @@ class Executor(ExecutionObserver):
         marker: str | None = None,
         max_items: int | None = None,
     ) -> GetDurableExecutionStateResponse:
-        """Return a page of operations from the pinned snapshot.
+        """Return a page of replay state from the pinned snapshot.
 
         Valid only while the execution is ``INVOKING``. The
         call is a pure read: no ``handler_seen_seq`` advance,
         no ``token_sequence`` bump, no idempotency mutation.
 
-        The page is bounded by both the invocation byte budget and
-        ``max_items`` (clamped to the service's per-page count bounds),
-        matching the service's dual byte-and-count paging.
+        The page is bounded by the state byte budget and by
+        ``max_items``, which the paginator normalizes.
 
         Raises:
             ResourceNotFoundException: execution does not exist.
@@ -618,15 +607,8 @@ class Executor(ExecutionObserver):
             msg = "Invalid checkpoint token"
             raise InvalidParameterValueException(msg)
 
-        resolved_max_items: int = (
-            self.DEFAULT_STATE_PAGE_MAX_ITEMS
-            if max_items is None
-            else max(1, min(max_items, self.MAX_STATE_PAGE_MAX_ITEMS))
-        )
         paginator = OperationPaginatorState.pin(execution)
-        ops, next_marker = paginator.page(
-            marker, self._max_invocation_page_bytes, resolved_max_items
-        )
+        ops, next_marker = paginator.page(marker, MAX_STATE_PAGE_BYTES, max_items)
 
         return GetDurableExecutionStateResponse(operations=ops, next_marker=next_marker)
 

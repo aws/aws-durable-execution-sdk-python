@@ -132,10 +132,10 @@ class WebRunnerConfig:
     # set True to opt into fast skip.
     skip_time: bool = False
 
-    # Invocation-input pagination cap (bytes). Handler receives pages
-    # up to this size; larger state is served via
-    # GetDurableExecutionState. None falls back to Executor default
-    # (5 MB).
+    # Invocation-input pagination cap (bytes). The handler's input
+    # carries state up to this size; the rest is served via
+    # GetDurableExecutionState, whose page budget is fixed. None falls
+    # back to the default (5 MiB).
     max_invocation_page_bytes: int | None = None
     # The functions a durable function may invoke, by name. Required for
     # chained invokes: the runner cannot learn a target's durability from
@@ -688,7 +688,6 @@ class DurableFunctionTestRunner:
             scheduler=self._scheduler,
             invoker=self._invoker,
             checkpoint_processor=self._checkpoint_processor,
-            max_invocation_page_bytes=self._max_invocation_page_bytes,
             invocation_timeout_seconds=invocation_timeout,
             registry=self._registry,
             clock=self._clock,
@@ -1091,7 +1090,6 @@ class WebRunner:
             scheduler=self._scheduler,
             invoker=self._invoker,
             checkpoint_processor=checkpoint_processor,
-            max_invocation_page_bytes=resolved_max_page_bytes,
             invocation_timeout_seconds=self._config.invocation_timeout_seconds,
             registry=self._registry,
             clock=clock,

@@ -5,6 +5,7 @@ from unittest.mock import Mock
 
 import pytest
 from aws_durable_execution_sdk_python.lambda_service import (
+    ContextOptions,
     ErrorObject,
     Operation,
     OperationAction,
@@ -383,3 +384,51 @@ def test_end_timestamp_not_set_for_non_terminal_states():
     result = processor.process(update, None, notifier, execution_arn, datetime.now(UTC))
 
     assert result.end_timestamp is None
+
+
+@pytest.mark.parametrize(
+    ("action", "context_options", "expected"),
+    [
+        (OperationAction.START, None, None),
+        (OperationAction.START, ContextOptions(replay_children=False), None),
+        (OperationAction.START, ContextOptions(replay_children=True), None),
+        (OperationAction.SUCCEED, None, False),
+        (OperationAction.SUCCEED, ContextOptions(replay_children=False), False),
+        (OperationAction.SUCCEED, ContextOptions(replay_children=True), True),
+        (OperationAction.SUCCEED, ContextOptions(replay_children=None), False),  # type: ignore[arg-type]
+        (OperationAction.FAIL, None, False),
+        (OperationAction.FAIL, ContextOptions(replay_children=False), False),
+        (OperationAction.FAIL, ContextOptions(replay_children=True), True),
+        (OperationAction.FAIL, ContextOptions(replay_children=None), False),  # type: ignore[arg-type]
+    ],
+    ids=[
+        "start-absent",
+        "start-false",
+        "start-true",
+        "succeed-absent",
+        "succeed-false",
+        "succeed-true",
+        "succeed-none",
+        "fail-absent",
+        "fail-false",
+        "fail-true",
+        "fail-none",
+    ],
+)
+def test_only_a_closing_update_decides_replay_children(
+    action, context_options, expected
+):
+    """START reports no ReplayChildren; a close reports an explicit Boolean."""
+    update = OperationUpdate(
+        operation_id="context-123",
+        operation_type=OperationType.CONTEXT,
+        action=action,
+        context_options=context_options,
+    )
+
+    result = ContextProcessor().process(
+        update, None, MockNotifier(), "arn:test", datetime.now(UTC)
+    )
+
+    assert result.context_details.replay_children is (expected is True)
+    assert result.to_dict()["ContextDetails"].get("ReplayChildren") is expected

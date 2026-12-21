@@ -1,6 +1,6 @@
 """Tests for step operation processor."""
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from unittest.mock import Mock
 
 import pytest
@@ -96,14 +96,13 @@ def test_process_retry_action():
     notifier = MockNotifier()
     execution_arn = "arn:aws:states:us-east-1:123456789012:execution:test"
 
-    current_op = Mock()
-    current_op.start_timestamp = datetime.now(UTC)
-    current_op.step_details = StepDetails(attempt=1, result="previous-result")
-    current_op.execution_details = None
-    current_op.context_details = None
-    current_op.wait_details = None
-    current_op.callback_details = None
-    current_op.chained_invoke_details = None
+    current_op = Operation(
+        operation_id="step-123",
+        operation_type=OperationType.STEP,
+        status=OperationStatus.STARTED,
+        start_timestamp=datetime.now(UTC),
+        step_details=StepDetails(attempt=1, result="previous-result"),
+    )
 
     step_options = StepOptions(next_attempt_delay_seconds=30)
     update = OperationUpdate(
@@ -176,6 +175,8 @@ def test_process_retry_action_without_current_operation():
 
     result = processor.process(update, None, notifier, execution_arn, datetime.now(UTC))
 
+    assert result.operation_id == "step-123"
+    assert result.name == "test-step"
     assert result.step_details.attempt == 1
     assert result.step_details.result is None
     assert result.step_details.error is None
@@ -434,3 +435,44 @@ def test_no_step_retry_calls_for_non_retry_actions():
     processor.process(update, None, notifier, execution_arn, datetime.now(UTC))
 
     assert len(notifier.step_retry_calls) == 0
+
+
+def test_retry_keeps_the_identity_the_start_recorded():
+    """A RETRY changes the step's attempt and status, never its identity."""
+    processor = StepProcessor()
+    started_at = datetime(2026, 1, 1, tzinfo=UTC)
+    started = processor.process(
+        OperationUpdate(
+            operation_id="step-123",
+            operation_type=OperationType.STEP,
+            action=OperationAction.START,
+            parent_id="parent-context",
+            name="charge",
+            sub_type="Step",
+        ),
+        None,
+        MockNotifier(),
+        "arn:test",
+        started_at,
+    )
+
+    retried = processor.process(
+        OperationUpdate(
+            operation_id="step-123",
+            operation_type=OperationType.STEP,
+            action=OperationAction.RETRY,
+            step_options=StepOptions(next_attempt_delay_seconds=30),
+        ),
+        started,
+        MockNotifier(),
+        "arn:test",
+        started_at + timedelta(seconds=5),
+    )
+
+    assert retried.status is OperationStatus.PENDING
+    assert retried.operation_id == "step-123"
+    assert retried.operation_type is OperationType.STEP
+    assert retried.sub_type == "Step"
+    assert retried.name == "charge"
+    assert retried.parent_id == "parent-context"
+    assert retried.start_timestamp == started_at

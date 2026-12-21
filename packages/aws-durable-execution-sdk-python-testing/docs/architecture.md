@@ -109,9 +109,10 @@ by the batch. See below. It does not build the response.
 ### `CheckpointCore` in `checkpoint/core.py`
 
 This is the one checkpoint write transaction shared by both entry
-points. Its `apply` advances `token_sequence` once. It returns one page
-of the operations the handler has not yet seen. It advances the delivery
-watermark only for what it returns. It records the idempotency entry so
+points. Its `apply` advances `token_sequence` once. It returns every
+operation the handler has not yet seen, in one response. It advances the
+delivery watermark to cover what it returns. It records the idempotency
+entry so
 a retried call can replay the same bytes. Its `match_cached` returns the
 cached record for a retried pair of `client_token` and
 `checkpoint_token`. The caller owns the gate. The caller owns
@@ -128,14 +129,36 @@ write.
 
 ### `OperationPaginatorState` in `execution.py`
 
-This is a pinned snapshot of an execution's operation list at one
-`token_sequence`. It serves every read the handler sees. It gives a page
-bounded by bytes for invocation input and `GetDurableExecutionState`. It
-gives the delta of operations past `handler_seen_seq` for a checkpoint
-response. It advances the delivery watermark forward. Pinning the
-sequence at construction means a page or delta sees one consistent
-snapshot even while the execution is mutated. It is frozen and cheap.
-Its lifetime is one call.
+This is a pinned snapshot of an execution's complete operation list at
+one `token_sequence`. It serves every read the handler sees, in two
+forms.
+
+- A page of replay state, for invocation input and
+  `GetDurableExecutionState`. Replay state is the snapshot without the
+  operations `OperationNavigator` omits. A page is bounded by bytes and
+  by item count.
+- The delta of operations past `handler_seen_seq`, for a checkpoint
+  response. The delta is read from the complete snapshot and is never
+  paged.
+
+It also advances the delivery watermark forward. Pinning the sequence at
+construction means a page or delta sees one consistent snapshot even
+while the execution is mutated. It is frozen and cheap. Its lifetime is
+one call.
+
+### `OperationNavigator` in `execution.py`
+
+This selects replay state from an operation list, as Lambda does. A
+context that succeeded or failed is returned without its descendants,
+unless it closed with `ReplayChildren` true. The handler gets such a
+context's saved result and does not replay the operations inside it. A
+running context keeps its descendants. So does an operation whose parent
+is not in the list. An omitted subtree stays omitted whatever the
+contexts inside it say.
+
+Only replay state is filtered. Checkpoint response deltas, the stored
+execution, the execution history, `UpdatedOperationIds` and the
+operations a test inspects keep every operation.
 
 ## Concurrency model
 
@@ -360,7 +383,7 @@ sequenceDiagram
   else cache miss
     W->>W: gate == INVOKING and token is current
     W->>Core: apply(updates)
-    Note over Core: validate, dispatch, upsert, touch,<br/>advance token_sequence, pin, delta,<br/>one page, advance watermark, record idempotency
+    Note over Core: validate, dispatch, upsert, touch,<br/>advance token_sequence, pin, complete delta,<br/>advance watermark, record idempotency
     Core-->>W: new token, response ops, effects
     W->>S: update(execution)
     W->>W: apply effects (complete / fail / schedule callback timeout)
@@ -374,10 +397,9 @@ A few points are worth calling out.
 1. Idempotency is checked before the gate and the token. A caller that
    retries a call that already succeeded gets the cached response. That
    holds even if the execution has moved on.
-2. The checkpoint response is one page. If the delta is larger than
-   `max_invocation_page_bytes`, it is cut to what fits. The watermark
-   advances only for the returned operations. The rest comes back on the
-   next checkpoint call.
+2. The checkpoint response carries the complete delta. No byte or item
+   budget cuts it, and it includes operations that replay state omits.
+   The watermark advances to cover every returned operation.
 3. Effects are applied after the write. Completion, failure, and callback
    timeout scheduling submit follow up work onto the execution's lane. A
    running lane task cannot re enter the lane. So they run once the write
@@ -396,6 +418,12 @@ action is allowed for the operation type through
 type. `CheckpointRequestDispatcher` then routes each update to the
 processor for its type, which produces the new operation. CHAINED_INVOKE
 has a validator but no processor, which is the unimplemented feature.
+
+The update that creates an operation fixes its ID, type, subtype, name,
+parent and start time. A later update changes the status and the details
+and keeps that identity, whatever identity the update carries. A context
+records `ReplayChildren` only from the update that closes it, and only
+true when that update asks for it. START decides nothing.
 
 ```mermaid
 flowchart TB
@@ -485,41 +513,57 @@ callers cannot leave an orphan future in the `_pending_wakeup` map.
 
 ## Pagination
 
-Three reads the handler sees all use `OperationPaginatorState`. The
-caller's job differs across them.
+Two reads the handler sees are paged. Both page replay state through
+`OperationPaginatorState.page`. The checkpoint response is not paged.
 
-| Read site                  | Pages? | Marker                      |
-|----------------------------|--------|-----------------------------|
-| `InitialExecutionState`    | Yes    | Real marker if state splits |
-| `GetDurableExecutionState` | Yes    | Real marker round trip      |
-| Checkpoint response delta  | No     | Always `None`               |
+| Read site                  | Content        | Byte budget              | Marker                      |
+|----------------------------|----------------|--------------------------|-----------------------------|
+| `InitialExecutionState`    | Replay state   | 5 MiB, configurable      | Real marker if state splits |
+| `GetDurableExecutionState` | Replay state   | 15 MiB, fixed            | Real marker round trip      |
+| Checkpoint response delta  | Complete delta | None                     | Always `None`               |
+
+`GetDurableExecutionState` pages the same way over HTTP, in
+`Executor.get_execution_state`, and in process, in
+`CheckpointProcessor.get_execution_state`. So the marker an invocation
+input carries continues on either path.
+
+### Page size
+
+A page ends at whichever limit it reaches first.
+
+- Items. A page holds 100 operations by default. A `MaxItems` below 1
+  also means 100. A larger `MaxItems` is honoured up to 1,000. The
+  invocation input passes no `MaxItems`, so its first page holds at most
+  100 operations, the EXECUTION operation included.
+- Bytes. The invocation input has a budget of 5 MiB, which is
+  `DEFAULT_MAX_INVOCATION_PAGE_BYTES`. `max_invocation_page_bytes` on
+  `DurableFunctionTestRunner.__init__` and `WebRunnerConfig` replaces
+  it, so a test can split the input across pages with a small value. A
+  `GetDurableExecutionState` page has a budget of 15 MiB, which is
+  `MAX_STATE_PAGE_BYTES`. That budget is not configurable.
+
+A page always holds at least one operation when one remains, so a walk
+always advances.
 
 ### Marker format
 
 Markers are opaque to the SDK. They are encoded as `"seq:idx"`. `seq` is
-the pinned `token_sequence`. `idx` is the next index into the snapshot. A
-marker raises `InvalidParameterValueException` in three cases. Its
-sequence does not match the pinned snapshot. Its index is out of range.
-It does not parse. So a marker is valid only while the execution is at
-the same `token_sequence`. Once a checkpoint advances the counter,
-outstanding markers become invalid. A marker can never page an old
-snapshot.
+the pinned `token_sequence`. `idx` is the index of the next operation in
+replay state, not in the complete snapshot. A marker raises
+`InvalidParameterValueException` in three cases. Its sequence does not
+match the pinned snapshot. Its index is not the index of an operation in
+replay state, which includes the index one past the end. It does not
+parse. So a marker is valid only while the execution is at the same
+`token_sequence`. Once a checkpoint advances the counter, outstanding
+markers become invalid. A marker can never page an old snapshot.
 
 ### Why the checkpoint response is not paged
 
-`GetDurableExecutionState` returns one page of a full snapshot. Its
-markers index into that snapshot. A checkpoint response returns a delta.
-Its markers could not round trip cleanly into `get_execution_state`. So a
-delta larger than the byte cap is cut to one page. The watermark advances
-only for the returned operations. The rest returns on the next checkpoint
-call.
-
-### `max_invocation_page_bytes`
-
-This is set on `DurableFunctionTestRunner.__init__` and `WebRunnerConfig`.
-Otherwise it is `DEFAULT_MAX_INVOCATION_PAGE_BYTES`. Every read that uses
-a paginator honours this cap. A test that wants to exercise a split
-across pages passes a small value.
+`GetDurableExecutionState` returns one page of replay state. Its markers
+index into that list. A checkpoint response returns a delta of the
+complete snapshot. Its markers could not round trip into
+`get_execution_state`. So the response returns the whole delta and its
+marker is always `None`.
 
 ## Where to look in the code
 

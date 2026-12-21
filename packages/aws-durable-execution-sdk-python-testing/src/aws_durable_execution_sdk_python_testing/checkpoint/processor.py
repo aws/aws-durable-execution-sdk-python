@@ -24,6 +24,7 @@ from aws_durable_execution_sdk_python_testing.clock import RealClock
 from aws_durable_execution_sdk_python_testing.exceptions import (
     InvalidParameterValueException,
 )
+from aws_durable_execution_sdk_python_testing.execution import OperationPaginatorState
 from aws_durable_execution_sdk_python_testing.observer import apply_effects
 from aws_durable_execution_sdk_python_testing.token import CheckpointToken
 
@@ -43,8 +44,11 @@ if TYPE_CHECKING:
     from aws_durable_execution_sdk_python_testing.stores.base import ExecutionStore
 
 
-# Canonical invocation-page byte budget, shared with the Executor.
+# Default byte budget of the operations an invocation's input carries.
 DEFAULT_MAX_INVOCATION_PAGE_BYTES = 5 * 1024 * 1024
+
+# Byte budget of one GetDurableExecutionState page. It is not configurable.
+MAX_STATE_PAGE_BYTES = 15 * 1024 * 1024
 
 
 class CheckpointProcessor:
@@ -141,21 +145,21 @@ class CheckpointProcessor:
     def get_execution_state(
         self,
         checkpoint_token: str,
-        next_marker: str,  # noqa: ARG002
-        max_items: int = 1000,  # noqa: ARG002
+        next_marker: str,
+        max_items: int | None = None,
     ) -> StateOutput:
-        """Get current execution state.
+        """Return the page of replay state that starts at ``next_marker``.
 
-        Returns the full navigable operation list with a null marker.
-        Marker round-tripping and the invocation-state gate are
-        enforced on the HTTP path in :class:`Executor`.
+        Without ``max_items`` the paginator applies its default page size.
+        The invocation-state gate is enforced on the HTTP path in
+        :class:`Executor`.
         """
         token = CheckpointToken.from_str(checkpoint_token)
         execution = self._store.load(token.execution_arn)
-        return StateOutput(
-            operations=execution.get_navigable_operations(),
-            next_marker=None,
+        operations, marker = OperationPaginatorState.pin(execution).page(
+            next_marker, MAX_STATE_PAGE_BYTES, max_items
         )
+        return StateOutput(operations=operations, next_marker=marker)
 
     def pause_execution(self, durable_execution_arn: str) -> None:
         """Experimental; may change or be removed in a future release.

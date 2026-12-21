@@ -23,8 +23,8 @@ classifiers = [
 ]
 dependencies = [
   "boto3>=1.42.1",
-  # Core 3.0.2 preserves empty errors when saved execution state is reloaded.
-  "aws-durable-execution-sdk-python>=3.0.2",
+  # Core 3.2.1 serializes a context's ReplayChildren by its status.
+  "aws-durable-execution-sdk-python>=3.2.1",
 ]
 
 [project.urls]
@@ -67,7 +67,7 @@ dependencies = [
   "pytest",
   "pytest-cov",
   "ruff",
-  "aws-durable-execution-sdk-python>=3.0.2",
+  "aws-durable-execution-sdk-python>=3.2.1",
 ]
 
 [tool.hatch.envs.test.scripts]

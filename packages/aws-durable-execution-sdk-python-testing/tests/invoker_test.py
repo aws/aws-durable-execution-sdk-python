@@ -1393,6 +1393,48 @@ def test_in_process_invoker_pages_oversized_initial_state():
     assert combined_ids == op_ids
 
 
+@pytest.mark.parametrize(
+    "invoker",
+    [InProcessInvoker(Mock(), Mock()), LambdaInvoker(Mock())],
+    ids=["in-process", "lambda"],
+)
+def test_invocation_input_carries_at_most_100_operations(invoker):
+    """The first page holds 100 operations, the EXECUTION operation
+    included, and a marker for the rest."""
+    execution = Execution.new(
+        StartDurableExecutionInput(
+            account_id="123456789012",
+            function_name="test-function",
+            function_qualifier="$LATEST",
+            execution_name="test-execution",
+            execution_timeout_seconds=300,
+            execution_retention_period_days=7,
+            invocation_id="test-invocation",
+        )
+    )
+    execution.start()
+    execution.operations.extend(
+        Operation(
+            operation_id=f"op-{i}",
+            operation_type=OperationType.STEP,
+            status=OperationStatus.STARTED,
+        )
+        for i in range(149)
+    )
+
+    first_page = invoker.create_invocation_input(execution).initial_execution_state
+
+    assert first_page.operations[0].operation_type is OperationType.EXECUTION
+    assert [op.operation_id for op in first_page.operations[1:]] == [
+        f"op-{i}" for i in range(99)
+    ]
+    rest, marker = OperationPaginatorState.pin(execution).page(
+        first_page.next_marker, DEFAULT_MAX_INVOCATION_PAGE_BYTES
+    )
+    assert rest == execution.operations[100:]
+    assert marker is None
+
+
 def test_in_process_invoker_single_page_has_empty_marker():
     """A state that fits in one page carries an empty next_marker."""
     execution = _make_execution_with_ops(["op-0", "op-1"])
