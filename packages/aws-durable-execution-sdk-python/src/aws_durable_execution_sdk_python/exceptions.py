@@ -422,6 +422,13 @@ class DagCycleError(DurableOperationError):
     """
 
 
+class DagInvalidTriggerRuleError(DurableOperationError):
+    """A DAG task uses a trigger rule that this release does not support.
+
+    Experimental; may change or be removed in a future release.
+    """
+
+
 class DagRegistrationClosedError(DurableOperationError):
     """A task method was called after DAG registration closed.
 
@@ -449,6 +456,7 @@ _DURABLE_OPERATION_ERROR_REGISTRY: dict[str, type[DurableOperationError]] = {
         DagDuplicateTaskError,
         DagForeignDependencyError,
         DagCycleError,
+        DagInvalidTriggerRuleError,
         DagRegistrationClosedError,
     ]
 }

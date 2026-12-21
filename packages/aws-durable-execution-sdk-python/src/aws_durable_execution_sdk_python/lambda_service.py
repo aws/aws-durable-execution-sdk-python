@@ -113,6 +113,8 @@ class OperationSubType(StrEnum):
     ``ChildConfig.sub_type`` is set. Compare with ``==``:
     ``operation.sub_type == OperationSubType.MAP`` is true for the operation
     that ``context.map()`` records.
+
+    DAG: Experimental; may change or be removed in a future release.
     """
 
     STEP = "Step"

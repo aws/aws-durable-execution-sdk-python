@@ -9,6 +9,7 @@ from typing import Any, cast
 import pytest
 
 import aws_durable_execution_sdk_python as sdk
+import aws_durable_execution_sdk_python.dag as dag_module
 from aws_durable_execution_sdk_python.dag import (
     DagConfig,
     DagContext,
@@ -22,13 +23,14 @@ from aws_durable_execution_sdk_python.exceptions import (
     DagDuplicateTaskError,
     DagForeignDependencyError,
     DagInvalidTaskNameError,
+    DagInvalidTriggerRuleError,
     DagRegistrationClosedError,
     DurableOperationError,
-    ValidationError,
 )
 from aws_durable_execution_sdk_python.execution import durable_execution
 from aws_durable_execution_sdk_python.lambda_service import (
     ErrorObject,
+    OperationSubType,
 )
 from aws_durable_execution_sdk_python_testing.runner import (
     DurableFunctionTestRunner,
@@ -142,6 +144,7 @@ def test_unregistered_handle_from_current_dag_is_rejected() -> None:
         DagDuplicateTaskError,
         DagForeignDependencyError,
         DagCycleError,
+        DagInvalidTriggerRuleError,
         DagRegistrationClosedError,
     ],
 )
@@ -189,8 +192,29 @@ def test_only_all_success_trigger_rule_is_accepted() -> None:
     )
 
     assert handle.trigger_rule(TriggerRule.ALL_SUCCESS) is handle
-    with pytest.raises(ValidationError):
+    with pytest.raises(DagInvalidTriggerRuleError):
         handle.trigger_rule(TriggerRule.ALL_DONE)
+    with pytest.raises(DagInvalidTriggerRuleError):
+        handle.trigger_rule(cast(Any, "NOT_A_RULE"))
+
+
+def test_first_registration_error_is_raised_at_validation() -> None:
+    d = _open_dag()
+    d.step(lambda _deps, _ctx: 1, name="same")
+    with pytest.raises(DagDuplicateTaskError):
+        d.step(lambda _deps, _ctx: 2, name="same")
+    with pytest.raises(DagInvalidTaskNameError):
+        d.step(lambda _deps, _ctx: 3, name="bad-name")
+
+    with pytest.raises(DagDuplicateTaskError):
+        d._validate_registration()  # noqa: SLF001
+
+
+def test_dag_operation_subtype_is_marked_experimental() -> None:
+    assert OperationSubType.DAG.value == "Dag"
+    assert "DAG: Experimental; may change or be removed in a future release." in (
+        OperationSubType.__doc__ or ""
+    )
 
 
 def test_dag_internals_are_not_public() -> None:
@@ -203,6 +227,7 @@ def test_dag_internals_are_not_public() -> None:
         "TriggerRule",
         "DagRegistrationClosedError",
         "DagInvalidTaskNameError",
+        "DagInvalidTriggerRuleError",
         "DagDuplicateTaskError",
         "DagForeignDependencyError",
         "DagCycleError",
@@ -213,6 +238,8 @@ def test_dag_internals_are_not_public() -> None:
     assert "dag" not in sdk.__all__
     assert not callable(getattr(sdk, "dag", None))
     assert not hasattr(sdk.DurableContext, "dag")
+    assert not hasattr(dag_module, "task")
+    assert callable(dag_module._task)  # noqa: SLF001
 
 
 def test_dag_config_defaults() -> None:

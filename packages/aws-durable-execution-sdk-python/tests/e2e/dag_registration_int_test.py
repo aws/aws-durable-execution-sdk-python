@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 
-from aws_durable_execution_sdk_python.config import Duration
+from aws_durable_execution_sdk_python.config import Duration, StepConfig
 from aws_durable_execution_sdk_python.dag import (
     DagConfig,
     DagContext,
@@ -23,9 +23,9 @@ from aws_durable_execution_sdk_python.exceptions import (
     DagDuplicateTaskError,
     DagForeignDependencyError,
     DagInvalidTaskNameError,
+    DagInvalidTriggerRuleError,
     DagRegistrationClosedError,
     DurableOperationError,
-    ValidationError,
 )
 from aws_durable_execution_sdk_python.execution import durable_execution
 from aws_durable_execution_sdk_python.lambda_service import (
@@ -100,6 +100,18 @@ def _cycle_registration(d: DagContext) -> None:
     a.after(b)
 
 
+def _unsupported_trigger_rule_registration(d: DagContext) -> None:
+    d.step(lambda _deps, _ctx: 1, name="a").trigger_rule(TriggerRule.ALL_DONE)
+
+
+def _caught_duplicate_registration(d: DagContext) -> None:
+    d.step(lambda _deps, _ctx: 1, name="same")
+    try:
+        d.step(lambda _deps, _ctx: 2, name="same")
+    except DagDuplicateTaskError:
+        pass
+
+
 @pytest.mark.parametrize(
     ("register", "error_type"),
     [
@@ -109,6 +121,7 @@ def _cycle_registration(d: DagContext) -> None:
         (_duplicate_name_registration, DagDuplicateTaskError),
         (_foreign_dependency_registration, DagForeignDependencyError),
         (_cycle_registration, DagCycleError),
+        (_unsupported_trigger_rule_registration, DagInvalidTriggerRuleError),
     ],
 )
 def test_registration_error_fails_dag_without_task_events(
@@ -140,6 +153,7 @@ def test_registration_error_fails_dag_without_task_events(
         (_duplicate_name_registration, DagDuplicateTaskError),
         (_foreign_dependency_registration, DagForeignDependencyError),
         (_cycle_registration, DagCycleError),
+        (_unsupported_trigger_rule_registration, DagInvalidTriggerRuleError),
     ],
 )
 def test_registration_error_type_is_rebuilt_on_replay(
@@ -149,10 +163,9 @@ def test_registration_error_type_is_rebuilt_on_replay(
     seen: list[type[BaseException]] = []
 
     def handler(_event: Any, context: Any) -> str:
-        with pytest.raises(ChildContextError) as exc_info:
+        with pytest.raises(error_type) as exc_info:
             dag(context, register, name="test_dag")
-        assert exc_info.value.__cause__ is not None
-        seen.append(type(exc_info.value.__cause__))
+        seen.append(type(exc_info.value))
         # The wait suspends the first invocation. The second invocation
         # replays the failed DAG from its checkpoint.
         context.wait(Duration.from_seconds(1), name="tail")
@@ -162,6 +175,39 @@ def test_registration_error_type_is_rebuilt_on_replay(
 
     assert result.status is InvocationStatus.SUCCEEDED
     assert seen == [error_type, error_type]
+
+
+def test_caught_registration_error_fails_dag_without_task_events() -> None:
+    def handler(_event: Any, context: Any) -> None:
+        dag(context, _caught_duplicate_registration, name="test_dag")
+
+    result = _run(handler)
+
+    assert result.status is InvocationStatus.FAILED
+    assert len(result.operations) == 1
+    dag_operation = result.operations[0]
+    assert dag_operation.operation_type is OperationType.CONTEXT
+    assert dag_operation.sub_type == OperationSubType.DAG
+    assert dag_operation.child_operations == []
+    assert dag_operation.error is not None
+    rebuilt = dag_operation.error.to_durable_operation_error()
+    assert type(rebuilt) is DagDuplicateTaskError
+
+
+def test_caught_registration_error_type_is_rebuilt_on_replay() -> None:
+    seen: list[type[BaseException]] = []
+
+    def handler(_event: Any, context: Any) -> str:
+        with pytest.raises(DagDuplicateTaskError) as exc_info:
+            dag(context, _caught_duplicate_registration, name="test_dag")
+        seen.append(type(exc_info.value))
+        context.wait(Duration.from_seconds(1), name="tail")
+        return "done"
+
+    result = _run(handler)
+
+    assert result.status is InvocationStatus.SUCCEEDED
+    assert seen == [DagDuplicateTaskError, DagDuplicateTaskError]
 
 
 def test_100_character_task_name_is_accepted() -> None:
@@ -378,7 +424,19 @@ def test_start_runs_operation_under_handle_task_id() -> None:
     captured: dict[str, Any] = {}
 
     def register(d: DagContext) -> None:
-        captured["handle"] = d.step(lambda _deps, _ctx: 1, name="a")
+        upstream = d.step(lambda _deps, _ctx: 1, name="upstream")
+        captured["upstream"] = upstream
+
+        def consume(deps: Any, _ctx: Any) -> int:
+            captured["received"] = deps[upstream]
+            return deps[upstream]
+
+        captured["handle"] = d.step(
+            consume,
+            name="a",
+            deps=[upstream],
+            config=StepConfig(sub_type="DagStep"),
+        )
 
     def handler(_event: Any, context: Any) -> str:
         with pytest.raises(ChildContextError) as exc_info:
@@ -387,7 +445,7 @@ def test_start_runs_operation_under_handle_task_id() -> None:
         handle = captured["handle"]
         start = handle._start  # noqa: SLF001
         assert start is not None
-        start(context, handle.logical_id, {})
+        start(context, handle.logical_id, {captured["upstream"]: 41})
         return "done"
 
     result = _run(handler)
@@ -395,8 +453,10 @@ def test_start_runs_operation_under_handle_task_id() -> None:
     handle = captured["handle"]
     assert handle.logical_id == "1-DAG_NODE_T_a"
     assert handle.task_id == _hashed("1-DAG_NODE_T_a")
+    assert captured["received"] == 41
     started = next(op for op in result.operations if op.name == "a")
     assert started.operation_id == handle.task_id
+    assert started.sub_type == "DagStep"
 
 
 def test_after_rejects_foreign_handle() -> None:
@@ -435,5 +495,6 @@ def test_unsupported_default_trigger_rule_fails_registration() -> None:
     assert dag_operation.child_operations == []
     assert dag_operation.error is not None
     assert dag_operation.error.type == (
-        f"{ValidationError.__module__}.{ValidationError.__qualname__}"
+        f"{DagInvalidTriggerRuleError.__module__}."
+        f"{DagInvalidTriggerRuleError.__qualname__}"
     )

@@ -21,12 +21,14 @@ from aws_durable_execution_sdk_python.config import (
 )
 from aws_durable_execution_sdk_python.context import DurableContext
 from aws_durable_execution_sdk_python.exceptions import (
+    ChildContextError,
     DagCycleError,
     DagDuplicateTaskError,
     DagForeignDependencyError,
     DagInvalidTaskNameError,
+    DagInvalidTriggerRuleError,
     DagRegistrationClosedError,
-    ValidationError,
+    DurableOperationError,
 )
 from aws_durable_execution_sdk_python.identifier import OperationIdNamespace
 from aws_durable_execution_sdk_python.lambda_service import OperationSubType
@@ -41,6 +43,14 @@ T = TypeVar("T")
 _TASK_NAME_PATTERN = re.compile(r"^[a-zA-Z0-9_]+$")
 _TASK_NAME_MAX_LENGTH = 100
 _DAG_NODE_MARKER = "DAG_NODE_T_"
+_DAG_ERROR_TYPES: tuple[type[DurableOperationError], ...] = (
+    DagInvalidTaskNameError,
+    DagDuplicateTaskError,
+    DagForeignDependencyError,
+    DagCycleError,
+    DagInvalidTriggerRuleError,
+    DagRegistrationClosedError,
+)
 
 
 class TriggerRule(StrEnum):
@@ -129,7 +139,9 @@ class TaskHandle(Generic[T]):
                 f"Unsupported trigger rule {rule!r} for DAG task "
                 f"{self.name!r}. Only ALL_SUCCESS is supported in this release."
             )
-            raise ValidationError(msg)
+            self._dag._raise_registration_error(  # noqa: SLF001
+                DagInvalidTriggerRuleError(msg)
+            )
         self._trigger_rule = rule
         return self
 
@@ -180,11 +192,17 @@ class DagContext:
         self._handles: list[TaskHandle[Any]] = []
         self._handle_set: set[TaskHandle[Any]] = set()
         self._names: set[str] = set()
+        self._first_error: DurableOperationError | None = None
         # The DAG runs as a child context, which always carries its logical id.
         self._logical_dag_id: str = cast(
             str,
             context._logical_operation_id,  # noqa: SLF001
         )
+
+    def _raise_registration_error(self, error: DurableOperationError) -> NoReturn:
+        if self._first_error is None:
+            self._first_error = error
+        raise error
 
     def _require_open(self) -> None:
         if self._closed:
@@ -207,7 +225,21 @@ class DagContext:
                 f"DAG {self._name!r} task dependency {dep!r} was not created by "
                 "this DAG's registration."
             )
-            raise DagForeignDependencyError(msg)
+            self._raise_registration_error(DagForeignDependencyError(msg))
+
+    def _validate_task_name(self, name: str) -> None:
+        if (
+            not isinstance(name, str)
+            or len(name) > _TASK_NAME_MAX_LENGTH
+            or _TASK_NAME_PATTERN.fullmatch(name) is None
+            or _DAG_NODE_MARKER in name
+        ):
+            msg = (
+                f"Invalid DAG task name {name!r}. A task name must be 1 to "
+                f"{_TASK_NAME_MAX_LENGTH} characters, match ^[a-zA-Z0-9_]+$, and "
+                f"not contain {_DAG_NODE_MARKER!r}."
+            )
+            self._raise_registration_error(DagInvalidTaskNameError(msg))
 
     def step(
         self,
@@ -237,7 +269,7 @@ class DagContext:
                 config=config,
             )
 
-        return task(
+        return _task(
             self,
             name,
             deps_tuple,
@@ -247,6 +279,8 @@ class DagContext:
         )
 
     def _validate_registration(self) -> None:
+        if self._first_error is not None:
+            raise self._first_error
         for handle in self._handles:
             for dep in handle._after:  # noqa: SLF001
                 self._validate_dependency(dep)
@@ -281,10 +315,10 @@ class DagContext:
 
         if visited != len(self._handles):
             msg = f"DAG {self._name!r} contains a dependency cycle."
-            raise DagCycleError(msg)
+            self._raise_registration_error(DagCycleError(msg))
 
 
-def task(
+def _task(
     d: DagContext,
     name: str,
     deps: Sequence[TaskHandle[Any]],
@@ -301,10 +335,10 @@ def task(
     runs during registration.
     """
     d._require_open()  # noqa: SLF001
-    _validate_task_name(name)
+    d._validate_task_name(name)  # noqa: SLF001
     if name in d._names:  # noqa: SLF001
         msg = f"Duplicate task name {name!r} in DAG {d._name!r}."  # noqa: SLF001
-        raise DagDuplicateTaskError(msg)
+        d._raise_registration_error(DagDuplicateTaskError(msg))  # noqa: SLF001
     for dep in deps:
         d._validate_dependency(dep)  # noqa: SLF001
     if (
@@ -315,7 +349,9 @@ def task(
             f"{d._config.default_trigger_rule!r} for DAG {d._name!r}. "  # noqa: SLF001
             "Only ALL_SUCCESS is supported in this release."
         )
-        raise ValidationError(msg)
+        d._raise_registration_error(  # noqa: SLF001
+            DagInvalidTriggerRuleError(msg)
+        )
 
     logical_id, task_id = d._task_ids(name)  # noqa: SLF001
     handle: TaskHandle[T] = TaskHandle(
@@ -331,21 +367,6 @@ def task(
     d._handle_set.add(handle)  # noqa: SLF001
     d._names.add(name)  # noqa: SLF001
     return handle
-
-
-def _validate_task_name(name: str) -> None:
-    if (
-        not isinstance(name, str)
-        or len(name) > _TASK_NAME_MAX_LENGTH
-        or _TASK_NAME_PATTERN.fullmatch(name) is None
-        or _DAG_NODE_MARKER in name
-    ):
-        msg = (
-            f"Invalid DAG task name {name!r}. A task name must be 1 to "
-            f"{_TASK_NAME_MAX_LENGTH} characters, match ^[a-zA-Z0-9_]+$, and "
-            f"not contain {_DAG_NODE_MARKER!r}."
-        )
-        raise DagInvalidTaskNameError(msg)
 
 
 class _DagNotImplementedError(NotImplementedError):
@@ -380,9 +401,19 @@ def dag(
         msg = "DAG execution is not implemented yet."
         raise _DagNotImplementedError(msg)
 
-    return context._run_in_child_context(  # noqa: SLF001
-        body,
-        name,
-        None,
-        OperationSubType.DAG.value,
-    )
+    # run_in_child_context is generic and raises ChildContextError with the
+    # inner failure on __cause__; translate DAG failures here, at the call
+    # site, so the DAG type re-fires identically on replay. Other failures keep
+    # the native ChildContextError wrapper.
+    try:
+        return context._run_in_child_context(  # noqa: SLF001
+            body,
+            name,
+            None,
+            OperationSubType.DAG.value,
+        )
+    except ChildContextError as e:
+        inner: BaseException | None = e.__cause__
+        if isinstance(inner, _DAG_ERROR_TYPES):
+            raise inner
+        raise
