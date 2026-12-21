@@ -367,6 +367,105 @@ def test_late_registration_from_stored_reference_fails_on_replay() -> None:
     assert seen == [DagRegistrationClosedError, DagRegistrationClosedError]
 
 
+def test_caught_late_registration_error_still_fails_execution() -> None:
+    captured: dict[str, Any] = {}
+    seen: list[str] = []
+
+    def register(d: DagContext) -> None:
+        captured["d"] = d
+        d.step(lambda _deps, _ctx: 1, name="a")
+
+    def handler(_event: Any, context: Any) -> str:
+        with pytest.raises(ChildContextError):
+            dag(context, register, name="test_dag")
+        try:
+            captured["d"].step(lambda _deps, _ctx: 2, name="late")
+        except DagRegistrationClosedError:
+            seen.append("caught")
+        return "done"
+
+    result = _run(handler)
+
+    assert seen == ["caught"]
+    assert result.status is InvocationStatus.FAILED
+    assert result.error is not None
+    assert type(result.error.to_durable_operation_error()) is DagRegistrationClosedError
+
+
+def test_registration_closed_error_from_register_reaches_caller_on_replay() -> None:
+    seen: list[type[BaseException]] = []
+
+    def register(_d: DagContext) -> None:
+        msg = "closed"
+        raise DagRegistrationClosedError(msg)
+
+    def handler(_event: Any, context: Any) -> str:
+        with pytest.raises(DagRegistrationClosedError) as exc_info:
+            dag(context, register, name="test_dag")
+        seen.append(type(exc_info.value))
+        context.wait(Duration.from_seconds(1), name="tail")
+        return "done"
+
+    result = _run(handler)
+
+    assert result.status is InvocationStatus.SUCCEEDED
+    assert seen == [DagRegistrationClosedError, DagRegistrationClosedError]
+
+
+def _nested_task_ids(
+    inner_dag: Any,
+) -> tuple[dict[str, Any], Any]:
+    captured: dict[str, Any] = {}
+
+    def register(d: DagContext) -> None:
+        captured["d"] = d
+        captured["handle"] = d.step(lambda _deps, _ctx: 1, name="a")
+
+    def handler(_event: Any, context: Any) -> None:
+        inner_dag(context, register, captured)
+        handle = captured["handle"]
+        handle._start(context, handle.logical_id, {})  # noqa: SLF001
+
+    return captured, _run(handler)
+
+
+def test_dag_in_child_context_uses_unhashed_logical_chain() -> None:
+    def inner(context: Any, register: Any, _captured: dict[str, Any]) -> None:
+        def body(child: Any) -> None:
+            with pytest.raises(ChildContextError):
+                dag(child, register, name="inner")
+
+        context.run_in_child_context(body, name="outer")
+
+    captured, result = _nested_task_ids(inner)
+
+    handle = captured["handle"]
+    assert captured["d"]._logical_dag_id == "1-1"  # noqa: SLF001
+    assert handle.logical_id == "1-1-DAG_NODE_T_a"
+    assert handle.task_id == _hashed("1-1-DAG_NODE_T_a")
+    started = next(op for op in result.operations if op.name == "a")
+    assert started.operation_id == handle.task_id
+
+
+def test_dag_in_dag_uses_unhashed_logical_chain() -> None:
+    def inner(context: Any, register: Any, _captured: dict[str, Any]) -> None:
+        def outer_register(outer: DagContext) -> None:
+            with pytest.raises(ChildContextError):
+                dag(outer._context, register, name="inner")  # noqa: SLF001
+
+        with pytest.raises(ChildContextError):
+            dag(context, outer_register, name="outer")
+
+    captured, result = _nested_task_ids(inner)
+
+    handle = captured["handle"]
+    assert captured["d"]._logical_dag_id == "1-1"  # noqa: SLF001
+    assert handle.logical_id == "1-1-DAG_NODE_T_a"
+    assert handle.task_id == _hashed("1-1-DAG_NODE_T_a")
+    started = next(op for op in result.operations if op.name == "a")
+    assert started.operation_id == handle.task_id
+
+
 def test_retained_handle_mutations_fail_after_registration_closes() -> None:
     captured: dict[str, Any] = {}
     seen: list[str] = []
@@ -390,7 +489,10 @@ def test_retained_handle_mutations_fail_after_registration_closes() -> None:
 
     result = _run(handler)
 
-    assert result.status is InvocationStatus.SUCCEEDED
+    # The caller caught both errors, and the execution still fails.
+    assert result.status is InvocationStatus.FAILED
+    assert result.error is not None
+    assert type(result.error.to_durable_operation_error()) is DagRegistrationClosedError
     assert seen == ["after", "trigger_rule"]
     assert captured["first"]._after == ()  # noqa: SLF001
     assert captured["first"]._trigger_rule is TriggerRule.ALL_SUCCESS  # noqa: SLF001

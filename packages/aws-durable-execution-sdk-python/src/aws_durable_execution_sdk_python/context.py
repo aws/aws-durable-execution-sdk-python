@@ -362,8 +362,11 @@ class DurableContext(DurableContextProtocol):
         self._step_id_prefix: str | None = (
             step_id_prefix if step_id_prefix is not None else parent_id
         )
+        # A child's logical id is the parent's logical id plus the counter, so
+        # it never contains a hashed ancestor id. Operation ids still hash the
+        # hashed prefix, so checkpoint ids do not change.
         self._operation_id_namespace: OperationIdNamespace = OperationIdNamespace(
-            self._step_id_prefix
+            self._step_id_prefix, logical_operation_id
         )
         # cached at construction to make invariant even if parent/prefix mutates.
         self._is_virtual: bool = self._parent_id != self._step_id_prefix

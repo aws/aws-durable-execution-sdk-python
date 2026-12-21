@@ -452,6 +452,7 @@ class ExecutionState:
         # _parent_done_lock so a detected replay mismatch cannot be lost.
         self._terminal_contexts: set[str] = set()
         self._branch_fatal_errors: dict[str, BaseException] = {}
+        self._execution_fatal_error: BaseException | None = None
 
         # Protects parent_to_children and parent_done. When both state locks are
         # required, acquire _completion_lock before _parent_done_lock.
@@ -1451,6 +1452,20 @@ class ExecutionState:
         """
         with self._branch_pools_lock:
             self._branch_pools.append(pool)
+
+    @property
+    def execution_fatal_error(self) -> BaseException | None:
+        """The first error recorded to fail the execution, or ``None``."""
+        return self._execution_fatal_error
+
+    def record_execution_fatal_error(self, error: BaseException) -> None:
+        """Record an error that fails the execution even if user code catches it.
+
+        The first error wins. The invocation raises it after the handler
+        returns, so the execution ends FAILED instead of SUCCEEDED.
+        """
+        if self._execution_fatal_error is None:
+            self._execution_fatal_error = error
 
     def record_branch_fatal_error(
         self, parent_operation_id: str, error: BaseException

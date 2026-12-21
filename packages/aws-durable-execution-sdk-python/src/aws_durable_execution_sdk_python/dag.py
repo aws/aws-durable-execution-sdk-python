@@ -75,6 +75,7 @@ class DagConfig:
 
     Args:
         max_concurrency: Maximum number of task operations running at once.
+            Defaults to 40 when omitted. Values below 1 are invalid.
         completion_config: Early-completion rules.
         default_trigger_rule: Default rule for tasks without an explicit rule.
         nesting: Default nesting for map and parallel tasks.
@@ -210,7 +211,11 @@ class DagContext:
                 f"DAG {self._name!r} registration is closed. Call task methods "
                 "on the DAG context only while register is running."
             )
-            raise DagRegistrationClosedError(msg)
+            error = DagRegistrationClosedError(msg)
+            # A caller can catch this error. Record it so the execution still
+            # fails.
+            self._context.state.record_execution_fatal_error(error)
+            raise error
 
     def _task_ids(self, name: str) -> tuple[str, str]:
         logical_id: str = f"{self._logical_dag_id}-{_DAG_NODE_MARKER}{name}"
@@ -254,7 +259,6 @@ class DagContext:
 
         Experimental; may change or be removed in a future release.
         """
-        self._require_open()
         deps_tuple: tuple[TaskHandle[Any], ...] = tuple(deps)
 
         def start(

@@ -28,6 +28,7 @@ from aws_durable_execution_sdk_python.exceptions import (
     DurableOperationError,
 )
 from aws_durable_execution_sdk_python.execution import durable_execution
+from aws_durable_execution_sdk_python.identifier import OperationIdNamespace
 from aws_durable_execution_sdk_python.lambda_service import (
     ErrorObject,
     OperationSubType,
@@ -57,7 +58,10 @@ def _assert_registration_reached_scheduler(exc_info: Any) -> None:
 
 def _open_dag() -> DagContext:
     return DagContext(
-        SimpleNamespace(_logical_operation_id="1"),  # type: ignore[arg-type]
+        SimpleNamespace(  # type: ignore[arg-type]
+            _logical_operation_id="1",
+            state=SimpleNamespace(record_execution_fatal_error=lambda _error: None),
+        ),
         name="test_dag",
         config=DagConfig(),
     )
@@ -196,6 +200,35 @@ def test_only_all_success_trigger_rule_is_accepted() -> None:
         handle.trigger_rule(TriggerRule.ALL_DONE)
     with pytest.raises(DagInvalidTriggerRuleError):
         handle.trigger_rule(cast(Any, "NOT_A_RULE"))
+
+
+def test_task_rejects_registration_after_close() -> None:
+    recorded: list[BaseException] = []
+    d = DagContext(
+        SimpleNamespace(  # type: ignore[arg-type]
+            _logical_operation_id="1",
+            state=SimpleNamespace(record_execution_fatal_error=recorded.append),
+        ),
+        name="test_dag",
+        config=DagConfig(),
+    )
+    d._closed = True  # noqa: SLF001
+
+    with pytest.raises(DagRegistrationClosedError):
+        dag_module._task(  # noqa: SLF001
+            d, "late", (), None, lambda _context, _logical_id, _resolved: 1
+        )
+
+    assert [type(error) for error in recorded] == [DagRegistrationClosedError]
+    assert d._handles == []  # noqa: SLF001
+
+
+def test_nested_logical_id_does_not_contain_hashed_ancestor() -> None:
+    root = OperationIdNamespace()
+    child = OperationIdNamespace(root.create_id_for_step(1), "1")
+
+    assert child.create_logical_id_for_step(1) == "1-1"
+    assert child.create_id_for_step(1) == _hashed(f"{root.create_id_for_step(1)}-1")
 
 
 def test_first_registration_error_is_raised_at_validation() -> None:

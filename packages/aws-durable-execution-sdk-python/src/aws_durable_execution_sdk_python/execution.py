@@ -359,6 +359,11 @@ def durable_execution(
                     invocation_input.durable_execution_arn,
                 )
 
+                # An error recorded as execution-fatal fails the execution even
+                # when user code caught it.
+                if execution_state.execution_fatal_error is not None:
+                    raise execution_state.execution_fatal_error
+
                 # The handler may finish while background checkpoint work is
                 # still running for async operations it did not await, such as
                 # early-completing map or parallel branches. If one of those
