@@ -71,6 +71,9 @@ from aws_durable_execution_sdk_python_otel.log_filter import (
 from aws_durable_execution_sdk_python_otel.otel_plugin_config import OtelPluginConfig
 from aws_durable_execution_sdk_python_otel.provider import create_tracer_provider
 from aws_durable_execution_sdk_python_otel.propagation import propagation_metadata
+from aws_durable_execution_sdk_python_otel.terminal_step_replay import (
+    preexisting_terminal_step_ids,
+)
 from aws_durable_execution_sdk_python_otel.timestamps import to_otel_timestamp
 
 
@@ -193,6 +196,9 @@ class InvocationOtelPlugin(DurableInstrumentationPlugin):
         # STEP attempt spans whose user function explicitly ended INCOMPLETE.
         # Only these spans are marked truncated during invocation cleanup.
         self._incomplete_attempt_span_keys: set[str] = set()
+        # STEP operations already terminal in invocation input/history; do not
+        # emit a synthetic segment if encountered again via UpdatedOperationIds.
+        self._preexisting_terminal_step_ids: frozenset[str] = frozenset()
         # Tokens returned by context.attach(), keyed by the span registry key,
         # paired with the thread that attached them. Every attach the plugin
         # owns is released through _detach_context so the plugin never leaves a
@@ -654,6 +660,9 @@ class InvocationOtelPlugin(DurableInstrumentationPlugin):
             self._tracing_enabled = False
             return
         self._execution_start_time = info.execution_start_time
+        self._preexisting_terminal_step_ids = preexisting_terminal_step_ids(
+            info.operations
+        )
         self._extracted_context = _ensure_extracted_context(
             self._context_extractor(info)
         )
@@ -908,6 +917,8 @@ class InvocationOtelPlugin(DurableInstrumentationPlugin):
         logger.debug("Durable operation started: %s", info)
         if not self._tracing_enabled:
             return
+        if info.operation_id in self._preexisting_terminal_step_ids:
+            return
         # Runs on the thread that drives the durable operation. The thread
         # running the handler body already carries this invocation's claim,
         # propagated from the invocation thread, but a branch of a map or
@@ -943,6 +954,8 @@ class InvocationOtelPlugin(DurableInstrumentationPlugin):
         """
         logger.debug("Durable operation ended: %s", info)
         if not self._tracing_enabled:
+            return
+        if info.operation_id in self._preexisting_terminal_step_ids:
             return
         span = self._get_span(info.operation_id)
         if span is None:
@@ -991,6 +1004,8 @@ class InvocationOtelPlugin(DurableInstrumentationPlugin):
         """
         logger.debug("Durable user function started: %s", info)
         if not self._tracing_enabled:
+            return
+        if info.operation_id in self._preexisting_terminal_step_ids:
             return
         # Runs on the thread executing user code -- a parallel branch runs on its
         # own thread -- so claim that thread for this invocation as well.
@@ -1066,6 +1081,8 @@ class InvocationOtelPlugin(DurableInstrumentationPlugin):
         """
         logger.debug("Durable user function ended: %s", info)
         if not self._tracing_enabled:
+            return
+        if info.operation_id in self._preexisting_terminal_step_ids:
             return
         if info.operation_type not in [OperationType.CONTEXT, OperationType.STEP]:
             raise RuntimeError(
