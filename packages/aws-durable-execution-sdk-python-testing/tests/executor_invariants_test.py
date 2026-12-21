@@ -866,7 +866,7 @@ def test_on_callback_created_direct_call():
 
 def test_checkpoint_returns_full_delta_in_one_response():
     """The checkpoint response returns the entire unseen delta in a
-    single response; the invocation page budget does not truncate it.
+    single response; no replay-state page limit truncates it.
     handler_seen_seq advances to cover every returned op, so a
     subsequent empty poll returns nothing.
 
@@ -875,9 +875,7 @@ def test_checkpoint_returns_full_delta_in_one_response():
     creation-order.
     """
     store = InMemoryExecutionStore()
-    # Deliberately tiny invocation page budget: it governs invocation-input
-    # paging only and must NOT truncate the checkpoint delta.
-    executor = Executor(store, Mock(), Mock(), Mock(), max_invocation_page_bytes=200)
+    executor = Executor(store, Mock(), Mock(), Mock())
 
     execution = Execution.new(
         StartDurableExecutionInput(
@@ -891,33 +889,35 @@ def test_checkpoint_returns_full_delta_in_one_response():
         )
     )
     execution.start()
+    execution.mark_state_delivered()
+
+    # 105 unseen operations recorded at 200 KiB each, 20.5 MiB together.
+    # That is more than a page of invocation input (5 MiB), more than a
+    # page of GetDurableExecutionState (15 MiB), and more than the 100
+    # operations either page holds.
+    unseen_ids = [f"op-{i}" for i in range(105)]
+    for op_id in unseen_ids:
+        execution.operations.append(
+            SvcOperation(
+                operation_id=op_id,
+                operation_type=OperationType.STEP,
+                status=OperationStatus.STARTED,
+            )
+        )
+        execution.operation_size_bytes[op_id] = 200 * 1024
+        execution.touch_operation(op_id)
     store.save(execution)
     arn = execution.durable_execution_arn
     executor._set_invocation_gate(arn, InvocationState.INVOKING)  # noqa: SLF001
 
     token = CheckpointToken(execution_arn=arn, token_sequence=0).to_str()
 
-    # Submit 5 ops of ~100 bytes each — far larger than the 200-byte
-    # invocation page budget. The checkpoint response must still return
-    # all of them.
-    updates = [
-        OperationUpdate(
-            operation_id=f"op-{i}",
-            operation_type=OperationType.STEP,
-            action=OperationAction.START,
-            name=f"op-{i}",
-            payload="x" * 100,
-        )
-        for i in range(5)
-    ]
-
     r1 = executor.checkpoint_execution(
-        execution_arn=arn, checkpoint_token=token, updates=updates
+        execution_arn=arn, checkpoint_token=token, updates=[]
     )
 
-    # Full delta in a single response — not truncated by the page budget.
-    r1_ids = {op.operation_id for op in r1.new_execution_state.operations}
-    assert r1_ids == {"op-0", "op-1", "op-2", "op-3", "op-4"}
+    # Full delta in a single response.
+    assert [op.operation_id for op in r1.new_execution_state.operations] == unseen_ids
 
     # Watermark advanced to cover everything: an empty follow-up poll
     # returns nothing.

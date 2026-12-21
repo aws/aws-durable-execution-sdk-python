@@ -165,8 +165,12 @@ def test_process_cancel_action():
     notifier = MockNotifier()
     execution_arn = "arn:aws:states:us-east-1:123456789012:execution:test"
 
-    current_op = Mock()
-    current_op.start_timestamp = datetime.now(UTC)
+    current_op = Operation(
+        operation_id="wait-123",
+        operation_type=OperationType.WAIT,
+        status=OperationStatus.STARTED,
+        start_timestamp=datetime.now(UTC),
+    )
 
     update = OperationUpdate(
         operation_id="wait-123",

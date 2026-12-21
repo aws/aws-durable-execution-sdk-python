@@ -1,10 +1,11 @@
 """Unit tests for execution module."""
 
 import json
+import random
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Literal
+from typing import Any, ClassVar, Literal
 from unittest.mock import patch, Mock
 
 import pytest
@@ -12,6 +13,7 @@ from aws_durable_execution_sdk_python.execution import (
     InvocationStatus,
 )
 from aws_durable_execution_sdk_python.lambda_service import (
+    ContextDetails,
     ErrorObject,
     Operation,
     OperationStatus,
@@ -27,6 +29,7 @@ from aws_durable_execution_sdk_python_testing.exceptions import (
 from aws_durable_execution_sdk_python_testing.execution import (
     CheckpointIdempotencyRecord,
     Execution,
+    OperationNavigator,
     OperationPaginatorState,
 )
 from aws_durable_execution_sdk_python_testing.model import StartDurableExecutionInput
@@ -1225,6 +1228,36 @@ def test_execution_new_fields_default_to_safe_values():
     assert execution.last_checkpoint is None
 
 
+@pytest.mark.parametrize("status", [OperationStatus.SUCCEEDED, OperationStatus.FAILED])
+def test_completed_context_without_details_survives_an_execution_round_trip(
+    status: OperationStatus,
+):
+    """A stored closed context without details reads back with the same
+    fields."""
+    execution = Execution(
+        "test-arn",
+        _make_start_input(),
+        [
+            Operation(
+                operation_id="ctx", operation_type=OperationType.CONTEXT, status=status
+            )
+        ],
+    )
+    expected = {
+        "Id": "ctx",
+        "Type": "CONTEXT",
+        "Status": status.value,
+        "ContextDetails": {"Result": None, "ReplayChildren": False},
+    }
+    assert execution.operations[0].to_json_dict() == expected
+
+    rehydrated = Execution.from_json_dict(
+        json.loads(json.dumps(execution.to_json_dict()))
+    )
+
+    assert [op.to_json_dict() for op in rehydrated.operations] == [expected]
+
+
 def test_execution_round_trip_preserves_new_fields():
     """Round-trip through to_json_dict / from_json_dict keeps all new
     persisted fields intact."""
@@ -1483,17 +1516,29 @@ def test_paginator_page_bounded_by_max_items():
     assert second_marker is None
 
 
-def test_paginator_page_max_items_none_is_unbounded_by_count():
-    """max_items=None keeps the byte-only behavior (no count bound)."""
-    execution = _make_execution_with_ops(
-        ["A", "B", "C"], sizes={"A": 1, "B": 1, "C": 1}
-    )
+@pytest.mark.parametrize(
+    ("max_items", "expected"),
+    [
+        (None, 100),
+        (0, 100),
+        (-3, 100),
+        (1, 1),
+        (101, 101),
+        (1000, 1000),
+        (1001, 1000),
+    ],
+    ids=["default", "zero", "negative", "one", "above-default", "cap", "above-cap"],
+)
+def test_paginator_page_normalizes_max_items(max_items: int | None, expected: int):
+    """A page holds 100 operations unless a positive MaxItems asks for
+    another count, and never more than 1,000."""
+    execution = _make_execution_with_ops([f"op-{i}" for i in range(1200)])
     paginator = OperationPaginatorState.pin(execution)
 
-    ops, next_marker = paginator.page(None, max_size_bytes=1_000_000, max_items=None)
+    ops, next_marker = paginator.page(None, 1_000_000, max_items)
 
-    assert [op.operation_id for op in ops] == ["A", "B", "C"]
-    assert next_marker is None
+    assert [op.operation_id for op in ops] == [f"op-{i}" for i in range(expected)]
+    assert next_marker == f"1:{expected}"
 
 
 def test_paginator_page_resumes_from_marker():
@@ -1628,7 +1673,242 @@ def test_advance_handler_seen_is_monotonic():
     assert execution.handler_seen_seq == 20
 
 
+def test_paginator_page_of_an_empty_snapshot_is_empty_without_a_marker():
+    """The first page of nothing is empty; no index is a valid marker."""
+    paginator = OperationPaginatorState.pin(_make_execution_with_ops([]))
+
+    assert paginator.page(None, max_size_bytes=100) == ([], None)
+    with pytest.raises(InvalidParameterValueException, match="Invalid marker"):
+        paginator.page("1:0", max_size_bytes=100)
+
+
 # endregion OperationPaginatorState
+# region replay state visibility
+
+
+def _replay_operation(
+    operation_id: str,
+    parent_id: str | None = None,
+    operation_type: OperationType = OperationType.STEP,
+    status: OperationStatus = OperationStatus.SUCCEEDED,
+    context_details: ContextDetails | None = None,
+) -> Operation:
+    return Operation(
+        operation_id=operation_id,
+        operation_type=operation_type,
+        status=status,
+        parent_id=parent_id,
+        context_details=context_details,
+    )
+
+
+def _replay_context(
+    operation_id: str,
+    status: OperationStatus,
+    parent_id: str | None = None,
+    *,
+    replay_children: bool = False,
+) -> Operation:
+    return _replay_operation(
+        operation_id,
+        parent_id,
+        OperationType.CONTEXT,
+        status,
+        ContextDetails(replay_children=replay_children),
+    )
+
+
+_REPLAY_TREE: list[Operation] = [
+    _replay_operation("root-step"),
+    _replay_context("running", OperationStatus.STARTED),
+    _replay_operation("running-child", "running"),
+    _replay_operation("orphan", "missing-parent"),
+    _replay_context("failed-outer", OperationStatus.FAILED),
+    _replay_context(
+        "retained-inner",
+        OperationStatus.SUCCEEDED,
+        "failed-outer",
+        replay_children=True,
+    ),
+    _replay_operation("retained-inner-child", "retained-inner"),
+    _replay_operation("failed-outer-child", "failed-outer"),
+    _replay_context("retained-outer", OperationStatus.SUCCEEDED, replay_children=True),
+    _replay_operation("retained-outer-child", "retained-outer"),
+    _replay_context("omitting-inner", OperationStatus.SUCCEEDED, "retained-outer"),
+    _replay_operation("omitting-inner-child", "omitting-inner"),
+    _replay_context(
+        "omitting-inner-running", OperationStatus.STARTED, "omitting-inner"
+    ),
+    _replay_operation("omitting-inner-grandchild", "omitting-inner-running"),
+    _replay_operation(
+        "bare", operation_type=OperationType.CONTEXT, status=OperationStatus.SUCCEEDED
+    ),
+    _replay_operation("bare-child", "bare"),
+]
+
+_REPLAY_TREE_VISIBLE_IDS: frozenset[str] = frozenset(
+    {
+        "root-step",
+        "running",
+        "running-child",
+        "orphan",
+        "failed-outer",
+        "retained-outer",
+        "retained-outer-child",
+        "omitting-inner",
+        "bare",
+    }
+)
+
+
+def _replay_tree_orders() -> list[list[Operation]]:
+    """Creation order, its reverse, and three fixed shuffles."""
+    orders: list[list[Operation]] = [_REPLAY_TREE, _REPLAY_TREE[::-1]]
+    for seed in (1, 2, 3):
+        shuffled: list[Operation] = list(_REPLAY_TREE)
+        random.Random(seed).shuffle(shuffled)
+        orders.append(shuffled)
+    return orders
+
+
+@pytest.mark.parametrize(
+    "operations",
+    _replay_tree_orders(),
+    ids=["creation", "reversed", "shuffle-1", "shuffle-2", "shuffle-3"],
+)
+def test_visible_operations_omit_descendants_of_closed_contexts(
+    operations: list[Operation],
+):
+    """Replay state keeps a root operation, a running context with its
+    child, and an operation whose parent is missing. A context that
+    failed or succeeded without ReplayChildren keeps its place and loses
+    every descendant, a retaining or running one included. A retaining
+    context keeps its children, except below an inner context that omits
+    them. The answer does not depend on the order of the input, which the
+    result preserves."""
+    visible = OperationNavigator.visible_operations(operations)
+
+    assert visible == [
+        op for op in operations if op.operation_id in _REPLAY_TREE_VISIBLE_IDS
+    ]
+
+
+class _CountedOperation(Operation):
+    """An operation that counts how often its parent is read."""
+
+    parent_reads: ClassVar[list[str]] = []
+
+    def __getattribute__(self, name: str) -> Any:
+        if name == "parent_id":
+            _CountedOperation.parent_reads.append(self.operation_id)
+        return super().__getattribute__(name)
+
+
+@pytest.mark.parametrize(
+    "root_status",
+    [OperationStatus.STARTED, OperationStatus.SUCCEEDED],
+    ids=["kept-chain", "pruned-chain"],
+)
+@pytest.mark.parametrize("deepest_first", [False, True], ids=["top-down", "bottom-up"])
+def test_visible_operations_read_each_parent_a_bounded_number_of_times(
+    root_status: OperationStatus, deepest_first: bool
+):
+    """An operation whose ancestor is already classified stops there. On a
+    chain of nested running contexts, kept or omitted as a whole, the walk
+    reads at most two parents per operation in either input order."""
+    depth = 500
+    _CountedOperation.parent_reads = []
+    chain: list[Operation] = [
+        _CountedOperation(
+            operation_id=f"context-{level}",
+            operation_type=OperationType.CONTEXT,
+            status=root_status if level == 0 else OperationStatus.STARTED,
+            parent_id=f"context-{level - 1}" if level else None,
+        )
+        for level in range(depth)
+    ]
+
+    visible = OperationNavigator.visible_operations(
+        chain[::-1] if deepest_first else chain
+    )
+
+    assert len(visible) == (depth if root_status is OperationStatus.STARTED else 1)
+    assert len(_CountedOperation.parent_reads) <= 2 * depth
+
+
+def test_visible_operations_keep_children_of_a_completed_non_context():
+    """Only a context decides whether its descendants are returned."""
+    operations = [_replay_operation("step"), _replay_operation("child", "step")]
+
+    assert OperationNavigator.visible_operations(operations) == operations
+
+
+@pytest.mark.parametrize("index", [-1, 2, 3], ids=["negative", "visible-end", "end"])
+def test_paginator_page_validates_the_marker_against_visible_operations(index: int):
+    """Index 2 exists in the three stored operations. Replay state holds
+    two, so 2 points past its end and is no page start."""
+    execution = _make_execution_with_ops(["after"])
+    execution.operations[:0] = [
+        _replay_context("closed", OperationStatus.SUCCEEDED),
+        _replay_operation("hidden", "closed"),
+    ]
+    paginator = OperationPaginatorState.pin(execution)
+
+    last_page = paginator.page("1:1", max_size_bytes=100)
+    assert [op.operation_id for op in last_page[0]] == ["after"]
+    assert last_page[1] is None
+    with pytest.raises(InvalidParameterValueException, match="Invalid marker"):
+        paginator.page(f"1:{index}", max_size_bytes=100)
+
+
+@pytest.mark.parametrize(
+    ("max_size_bytes", "max_items"),
+    [(1, None), (150, None), (250, None), (1_000_000, 1), (1_000_000, 2), (250, 3)],
+    ids=["one-per-page", "bytes-150", "bytes-250", "items-1", "items-2", "both"],
+)
+def test_paginator_pages_return_each_visible_operation_exactly_once(
+    max_size_bytes: int, max_items: int | None
+):
+    """Walking the markers yields replay state in order with no gap and
+    no repeat, wherever an omitted descendant sits against a page end."""
+    execution = _make_execution_with_ops([])
+    execution.operations = list(_REPLAY_TREE)
+    execution.operation_size_bytes = {op.operation_id: 100 for op in _REPLAY_TREE}
+    paginator = OperationPaginatorState.pin(execution)
+
+    walked: list[str] = []
+    marker: str | None = None
+    for _ in range(len(_REPLAY_TREE)):
+        ops, marker = paginator.page(marker, max_size_bytes, max_items)
+        walked.extend(op.operation_id for op in ops)
+        if marker is None:
+            break
+
+    assert marker is None
+    assert walked == [
+        op.operation_id
+        for op in _REPLAY_TREE
+        if op.operation_id in _REPLAY_TREE_VISIBLE_IDS
+    ]
+
+
+def test_unseen_operations_include_descendants_that_replay_state_omits():
+    """A checkpoint delta reads the complete snapshot, not replay state."""
+    execution = _make_execution_with_ops([], touched={"closed": 1, "hidden": 2})
+    execution.operations = [
+        _replay_context("closed", OperationStatus.SUCCEEDED),
+        _replay_operation("hidden", "closed"),
+    ]
+    paginator = OperationPaginatorState.pin(execution)
+
+    assert [op.operation_id for op in paginator.page(None, 100)[0]] == ["closed"]
+    assert [op.operation_id for op in paginator.unseen_operations()] == [
+        "closed",
+        "hidden",
+    ]
+
+
+# endregion replay state visibility
 
 
 def test_start_without_invocation_id_raises():

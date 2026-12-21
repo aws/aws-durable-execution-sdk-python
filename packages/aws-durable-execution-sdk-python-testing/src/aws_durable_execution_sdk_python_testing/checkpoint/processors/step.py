@@ -67,16 +67,18 @@ class StepProcessor(OperationProcessor):
                     error=update.error,
                 )
 
-                # Create new operation with updated step_details
+                # Create new operation with updated step_details. Its
+                # identity is the stored operation's when there is one.
+                identity: Operation | OperationUpdate = current_op or update
                 retry_operation = Operation(
-                    operation_id=update.operation_id,
-                    operation_type=update.operation_type,
+                    operation_id=identity.operation_id,
+                    operation_type=identity.operation_type,
                     status=OperationStatus.PENDING,
-                    parent_id=update.parent_id,
-                    name=update.name,
+                    parent_id=identity.parent_id,
+                    name=identity.name,
                     start_timestamp=(current_op.start_timestamp if current_op else now),
                     end_timestamp=None,
-                    sub_type=update.sub_type,
+                    sub_type=identity.sub_type,
                     execution_details=current_op.execution_details
                     if current_op
                     else None,

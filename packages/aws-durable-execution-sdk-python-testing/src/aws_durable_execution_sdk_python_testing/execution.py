@@ -6,7 +6,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 from enum import Enum
 from threading import Lock
-from typing import Any
+from typing import Any, ClassVar
 from uuid import uuid4
 
 from aws_durable_execution_sdk_python.execution import (
@@ -876,6 +876,49 @@ class Execution:
                 )
 
 
+class OperationNavigator:
+    """Selects the operations that replay state returns to a handler.
+
+    Lambda returns a closed context without its descendants unless the
+    context closed with ``ReplayChildren`` true. A running context and an
+    operation whose parent is not in the list keep their place.
+    """
+
+    @staticmethod
+    def visible_operations(operations: list[Operation]) -> list[Operation]:
+        """Return ``operations`` without the omitted descendants, in order.
+
+        Each operation walks up its parents until it reaches one that is
+        already classified, so every operation is classified once.
+        """
+        by_id: dict[str, Operation] = {op.operation_id: op for op in operations}
+        kept: set[str] = set()
+        pruned: set[str] = set()
+        for operation in operations:
+            chain: list[str] = [operation.operation_id]
+            destination: set[str] = kept
+            parent_id: str | None = operation.parent_id
+            while parent_id in by_id:
+                parent: Operation = by_id[parent_id]
+                if parent_id in pruned or (
+                    parent.operation_type is OperationType.CONTEXT
+                    and parent.status
+                    in {OperationStatus.SUCCEEDED, OperationStatus.FAILED}
+                    and not (
+                        parent.context_details
+                        and parent.context_details.replay_children
+                    )
+                ):
+                    destination = pruned
+                    break
+                if parent_id in kept:
+                    break
+                chain.append(parent_id)
+                parent_id = parent.parent_id
+            destination.update(chain)
+        return [op for op in operations if op.operation_id not in pruned]
+
+
 @dataclass(frozen=True)
 class OperationPaginatorState:
     """Pinned context for serving operation state to the handler.
@@ -883,12 +926,14 @@ class OperationPaginatorState:
     One class does three jobs that share a pinned snapshot of the
     execution's operation graph:
 
-    * :meth:`page` — bytes-bounded pagination across the snapshot,
-      used by invocation-input construction and
-      ``GetDurableExecutionState``.
+    * :meth:`page` — pagination across the snapshot's replay state,
+      bounded by bytes and by item count, used by invocation-input
+      construction and ``GetDurableExecutionState``. Replay state omits
+      the descendants :class:`OperationNavigator` leaves out.
     * :meth:`unseen_operations` — strict ``> handler_seen_seq``
-      delta filter, used by ``checkpoint_execution`` to decide which
-      ops go back to the handler.
+      delta filter over the complete snapshot, used by
+      ``checkpoint_execution`` to decide which ops go back to the
+      handler.
     * :meth:`advance_handler_seen` — monotonic forward update of the
       delivery watermark on the wrapped :class:`Execution`, called
       after a checkpoint response is constructed and its ops are
@@ -900,6 +945,10 @@ class OperationPaginatorState:
     snapshot, even if the underlying :class:`Execution` is mutated
     between method calls.
     """
+
+    # Item bounds of one page, as Lambda applies them.
+    DEFAULT_PAGE_ITEMS: ClassVar[int] = 100
+    MAX_PAGE_ITEMS: ClassVar[int] = 1000
 
     execution: Execution
     pinned_token_sequence: int
@@ -922,13 +971,26 @@ class OperationPaginatorState:
         max_size_bytes: int,
         max_items: int | None = None,
     ) -> tuple[list[Operation], str | None]:
-        """Return a page of ops starting after ``marker``, bounded by
-        ``max_size_bytes`` and, when given, ``max_items``. Second element
-        of the tuple is a marker for the next page, or ``None`` when the
-        page fits everything."""
-        start_idx = self._resolve_marker(marker)
+        """Return a page of replay state starting at ``marker``, bounded
+        by ``max_size_bytes`` and ``max_items``. Second element of the
+        tuple is a marker for the next page, or ``None`` when the page
+        reaches the end.
+
+        ``max_items`` defaults to 100 when it is absent or below 1, and
+        is capped at 1,000. The marker indexes the same visible list the
+        page is cut from.
+        """
+        visible_operations: list[Operation] = OperationNavigator.visible_operations(
+            self.snapshot_operations
+        )
+        start_idx: int = self._resolve_marker(marker, len(visible_operations))
+        item_limit: int = (
+            self.DEFAULT_PAGE_ITEMS
+            if max_items is None or max_items < 1
+            else min(max_items, self.MAX_PAGE_ITEMS)
+        )
         return self._walk_page(
-            self.snapshot_operations, start_idx, max_size_bytes, max_items
+            visible_operations, start_idx, max_size_bytes, item_limit
         )
 
     def unseen_operations(self) -> list[Operation]:
@@ -962,7 +1024,7 @@ class OperationPaginatorState:
         ops: list[Operation],
         start_idx: int,
         max_size_bytes: int,
-        max_items: int | None = None,
+        max_items: int,
     ) -> tuple[list[Operation], str | None]:
         selected: list[Operation] = []
         total = 0
@@ -970,7 +1032,7 @@ class OperationPaginatorState:
             op = ops[i]
             size = self._size_for(op)
             over_bytes: bool = total + size > max_size_bytes
-            over_count: bool = max_items is not None and len(selected) >= max_items
+            over_count: bool = len(selected) >= max_items
             if selected and (over_bytes or over_count):
                 return selected, self._encode_marker(i)
             selected.append(op)
@@ -982,14 +1044,14 @@ class OperationPaginatorState:
         # floor at 1 to guarantee pagination always advances.
         return max(self.execution.operation_size_bytes.get(op.operation_id, 0), 1)
 
-    def _resolve_marker(self, marker: str | None) -> int:
+    def _resolve_marker(self, marker: str | None, visible_count: int) -> int:
         if marker is None:
             return 0
         seq, idx = self._decode_marker(marker)
         if seq != self.pinned_token_sequence:
             msg = "Invalid marker"
             raise InvalidParameterValueException(msg)
-        if idx < 0 or idx > len(self.snapshot_operations):
+        if not 0 <= idx < visible_count:
             msg = "Invalid marker"
             raise InvalidParameterValueException(msg)
         return idx

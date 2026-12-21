@@ -3161,8 +3161,8 @@ def test_operation_to_dict_serializes_context_error_and_replay_children():
     assert context["ReplayChildren"] is True
 
 
-def test_operation_to_dict_omits_absent_context_error_and_replay_children():
-    """Operation.to_dict omits Error and ReplayChildren when they are not set."""
+def test_operation_to_dict_omits_absent_context_error():
+    """Operation.to_dict omits Error when a completed context has none."""
     op = Operation(
         operation_id="ctx-2",
         operation_type=OperationType.CONTEXT,
@@ -3172,7 +3172,162 @@ def test_operation_to_dict_omits_absent_context_error_and_replay_children():
 
     context = op.to_dict()["ContextDetails"]
 
-    assert context == {"Result": '"hello"'}
+    assert context == {"Result": '"hello"', "ReplayChildren": False}
+
+
+@pytest.mark.parametrize("status", ["SUCCEEDED", "FAILED"])
+@pytest.mark.parametrize(
+    ("context_details", "expected"),
+    [
+        ({"Result": "r"}, False),
+        ({"Result": "r", "ReplayChildren": False}, False),
+        ({"Result": "r", "ReplayChildren": True}, True),
+    ],
+    ids=["absent", "false", "true"],
+)
+def test_completed_context_serializes_replay_children_as_explicit_boolean(
+    status, context_details, expected
+):
+    """A closed context always reports ReplayChildren, false included."""
+    op = Operation.from_dict(
+        {
+            "Id": "ctx",
+            "Type": "CONTEXT",
+            "Status": status,
+            "ContextDetails": context_details,
+        }
+    )
+
+    assert op.to_dict()["ContextDetails"] == {"Result": "r", "ReplayChildren": expected}
+    assert op.to_json_dict()["ContextDetails"] == {
+        "Result": "r",
+        "ReplayChildren": expected,
+    }
+
+
+@pytest.mark.parametrize(
+    "context_details",
+    [
+        {"Result": "r"},
+        {"Result": "r", "ReplayChildren": False},
+        {"Result": "r", "ReplayChildren": True},
+    ],
+    ids=["absent", "false", "true"],
+)
+def test_started_context_serializes_without_replay_children(context_details):
+    """A running context has not decided child retention, so reports none."""
+    op = Operation.from_dict(
+        {
+            "Id": "ctx",
+            "Type": "CONTEXT",
+            "Status": "STARTED",
+            "ContextDetails": context_details,
+        }
+    )
+
+    assert op.to_dict()["ContextDetails"] == {"Result": "r"}
+    assert op.to_json_dict()["ContextDetails"] == {"Result": "r"}
+
+
+@pytest.mark.parametrize("status", [OperationStatus.SUCCEEDED, OperationStatus.FAILED])
+def test_completed_context_built_without_details_serializes_false(status):
+    """A closed context reports an explicit Boolean even with no details."""
+    op = Operation(
+        operation_id="ctx", operation_type=OperationType.CONTEXT, status=status
+    )
+
+    assert op.to_dict() == {
+        "Id": "ctx",
+        "Type": "CONTEXT",
+        "Status": status.value,
+        "ContextDetails": {"Result": None, "ReplayChildren": False},
+    }
+    assert op.to_json_dict() == op.to_dict()
+
+
+@pytest.mark.parametrize("status", [OperationStatus.SUCCEEDED, OperationStatus.FAILED])
+def test_completed_context_built_without_details_survives_a_json_round_trip(status):
+    """A closed context without details reads back with the same fields."""
+    op = Operation(
+        operation_id="ctx", operation_type=OperationType.CONTEXT, status=status
+    )
+
+    assert Operation.from_json_dict(op.to_json_dict()).to_json_dict() == {
+        "Id": "ctx",
+        "Type": "CONTEXT",
+        "Status": status.value,
+        "ContextDetails": {"Result": None, "ReplayChildren": False},
+    }
+
+
+@pytest.mark.parametrize("status", ["SUCCEEDED", "FAILED"])
+def test_completed_context_decoded_from_empty_details_serializes_false(status):
+    """Empty ContextDetails on the wire come back with ReplayChildren false."""
+    data = {"Id": "ctx", "Type": "CONTEXT", "Status": status, "ContextDetails": {}}
+
+    assert Operation.from_dict(data).to_dict() == {
+        "Id": "ctx",
+        "Type": "CONTEXT",
+        "Status": status,
+        "ContextDetails": {"Result": None, "ReplayChildren": False},
+    }
+
+
+@pytest.mark.parametrize(
+    "operation_type",
+    [OperationType.STEP, OperationType.WAIT, OperationType.CHAINED_INVOKE],
+)
+def test_completed_non_context_built_without_details_has_no_context_details(
+    operation_type,
+):
+    """Only a context reports ContextDetails."""
+    op = Operation(
+        operation_id="op",
+        operation_type=operation_type,
+        status=OperationStatus.SUCCEEDED,
+    )
+
+    assert op.to_dict() == {
+        "Id": "op",
+        "Type": operation_type.value,
+        "Status": "SUCCEEDED",
+    }
+
+
+def test_started_context_built_without_details_serializes_none():
+    """A running context without details reports no ContextDetails."""
+    op = Operation(
+        operation_id="ctx",
+        operation_type=OperationType.CONTEXT,
+        status=OperationStatus.STARTED,
+    )
+
+    assert op.to_dict() == {"Id": "ctx", "Type": "CONTEXT", "Status": "STARTED"}
+
+
+def test_started_context_built_with_replay_children_serializes_without_it():
+    """The status decides the field, not an inconsistent in-memory value."""
+    op = Operation(
+        operation_id="ctx",
+        operation_type=OperationType.CONTEXT,
+        status=OperationStatus.STARTED,
+        context_details=ContextDetails(replay_children=True),
+    )
+
+    assert op.to_dict()["ContextDetails"] == {"Result": None}
+
+
+@pytest.mark.parametrize("status", ["STARTED", "SUCCEEDED", "FAILED"])
+def test_non_context_operation_serializes_without_context_details(status):
+    """Operations other than contexts never report ReplayChildren."""
+    data = {
+        "Id": "step",
+        "Type": "STEP",
+        "Status": status,
+        "StepDetails": {"Attempt": 1, "Result": "r"},
+    }
+
+    assert Operation.from_dict(data).to_dict() == data
 
 
 # region subtypes

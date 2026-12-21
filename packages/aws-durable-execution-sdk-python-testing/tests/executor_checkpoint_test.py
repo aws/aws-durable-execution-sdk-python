@@ -39,7 +39,10 @@ from aws_durable_execution_sdk_python_testing.execution import (
     ExecutionStatus,
 )
 from aws_durable_execution_sdk_python_testing.executor import Executor, InvocationState
-from aws_durable_execution_sdk_python_testing.invoker import InvokeResponse
+from aws_durable_execution_sdk_python_testing.invoker import (
+    InvokeResponse,
+    LambdaInvoker,
+)
 from aws_durable_execution_sdk_python_testing.model import StartDurableExecutionInput
 from aws_durable_execution_sdk_python_testing.stores.memory import (
     InMemoryExecutionStore,
@@ -874,8 +877,6 @@ def test_paginated_invocation_input_round_trips_through_get_state():
     executor, store, execution, token_0 = _make_executor_with_started_execution()
     arn = execution.durable_execution_arn
 
-    # Seed several STEP ops of non-trivial size so pagination actually
-    # kicks in at a low byte cap.
     updates = [
         OperationUpdate(
             operation_id=f"op-{i}",
@@ -890,11 +891,9 @@ def test_paginated_invocation_input_round_trips_through_get_state():
         execution_arn=arn, checkpoint_token=token_0, updates=updates
     )
 
-    # Configure a small page cap so get_execution_state splits.
-    executor._max_invocation_page_bytes = 400  # noqa: SLF001
-
+    # The state byte budget is fixed, so a small item count splits the state.
     first_page = executor.get_execution_state(
-        execution_arn=arn, checkpoint_token=r1.checkpoint_token
+        execution_arn=arn, checkpoint_token=r1.checkpoint_token, max_items=2
     )
     assert first_page.next_marker is not None
 
@@ -902,6 +901,7 @@ def test_paginated_invocation_input_round_trips_through_get_state():
         execution_arn=arn,
         checkpoint_token=r1.checkpoint_token,
         marker=first_page.next_marker,
+        max_items=2,
     )
 
     # Continue fetching until the walk exhausts.
@@ -913,6 +913,7 @@ def test_paginated_invocation_input_round_trips_through_get_state():
             execution_arn=arn,
             checkpoint_token=r1.checkpoint_token,
             marker=marker,
+            max_items=2,
         )
         combined_ids += [op.operation_id for op in page.operations]
         marker = page.next_marker
@@ -920,6 +921,68 @@ def test_paginated_invocation_input_round_trips_through_get_state():
     # Full state at the pinned sequence, creation order.
     expected_ids = [op.operation_id for op in store.load(arn).operations]
     assert combined_ids == expected_ids
+
+
+def test_state_read_continues_an_invocation_marker_within_its_own_byte_budget(
+    request: pytest.FixtureRequest,
+):
+    """The invocation input holds 5 MiB of operations. The state read that
+    continues its marker holds 15 MiB, whatever the invocation budget is."""
+    executor, store, execution, token_0 = _make_executor_with_started_execution()
+    # Finalizers run last-in first-out: the executor, then its workers.
+    request.addfinalizer(executor._registry.shutdown)  # noqa: SLF001
+    request.addfinalizer(executor.shutdown)
+    arn = execution.durable_execution_arn
+    r1 = executor.checkpoint_execution(
+        execution_arn=arn,
+        checkpoint_token=token_0,
+        updates=[_step_start_update(f"op-{i}") for i in range(5)],
+    )
+    execution = store.load(arn)
+    for i in range(5):
+        execution.operation_size_bytes[f"op-{i}"] = 4 * 1024 * 1024
+
+    initial_state = (
+        LambdaInvoker(Mock()).create_invocation_input(execution).initial_execution_state
+    )
+    second_page = executor.get_execution_state(
+        arn, checkpoint_token=r1.checkpoint_token, marker=initial_state.next_marker
+    )
+    third_page = executor.get_execution_state(
+        arn, checkpoint_token=r1.checkpoint_token, marker=second_page.next_marker
+    )
+
+    assert [op.operation_id for op in initial_state.operations[1:]] == ["op-0"]
+    assert [op.operation_id for op in second_page.operations] == [
+        "op-1",
+        "op-2",
+        "op-3",
+    ]
+    assert [op.operation_id for op in third_page.operations] == ["op-4"]
+    assert third_page.next_marker is None
+
+
+def test_state_read_leaves_max_items_to_the_paginator(
+    request: pytest.FixtureRequest,
+):
+    """A MaxItems below 1 means the default page of 100, not a page of one."""
+    executor, _store, execution, token_0 = _make_executor_with_started_execution()
+    # Finalizers run last-in first-out: the executor, then its workers.
+    request.addfinalizer(executor._registry.shutdown)  # noqa: SLF001
+    request.addfinalizer(executor.shutdown)
+    arn = execution.durable_execution_arn
+    r1 = executor.checkpoint_execution(
+        execution_arn=arn,
+        checkpoint_token=token_0,
+        updates=[_step_start_update(f"op-{i}") for i in range(3)],
+    )
+
+    page = executor.get_execution_state(
+        arn, checkpoint_token=r1.checkpoint_token, max_items=0
+    )
+
+    assert len(page.operations) == 4
+    assert page.next_marker is None
 
 
 # endregion

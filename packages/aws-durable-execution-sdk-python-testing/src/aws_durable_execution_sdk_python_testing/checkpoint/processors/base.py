@@ -95,14 +95,18 @@ class OperationProcessor:
         )
 
     def _create_context_details(self, update: OperationUpdate) -> ContextDetails | None:
-        """Create ContextDetails from OperationUpdate."""
+        """Create ContextDetails from OperationUpdate.
+
+        Only the update that closes a context decides whether its children
+        are kept, and only by asking for it explicitly. START decides nothing.
+        """
         return (
             ContextDetails(
                 result=update.payload,
                 error=update.error,
-                replay_children=update.context_options.replay_children
-                if update.context_options
-                else False,
+                replay_children=update.action is not OperationAction.START
+                and update.context_options is not None
+                and update.context_options.replay_children is True,
             )
             if update.operation_type == OperationType.CONTEXT
             else None
@@ -173,7 +177,13 @@ class OperationProcessor:
         status: OperationStatus,
         now: datetime.datetime,
     ) -> Operation:
-        """Transform OperationUpdate to Operation, always creating new Operation."""
+        """Transform OperationUpdate to Operation, always creating new Operation.
+
+        The first update that creates an operation fixes its ID, type,
+        subtype, name, parent and start time. A later update changes none
+        of them, whatever identity it carries.
+        """
+        identity: Operation | OperationUpdate = current_operation or update
         start_time: datetime.datetime | None = self._get_start_time(
             current_operation, now
         )
@@ -189,14 +199,14 @@ class OperationProcessor:
         wait_details = self._create_wait_details(update, current_operation, now)
 
         return Operation(
-            operation_id=update.operation_id,
-            parent_id=update.parent_id,
-            name=update.name,
+            operation_id=identity.operation_id,
+            parent_id=identity.parent_id,
+            name=identity.name,
             start_timestamp=start_time,
             end_timestamp=end_time,
-            operation_type=update.operation_type,
+            operation_type=identity.operation_type,
             status=status,
-            sub_type=update.sub_type,
+            sub_type=identity.sub_type,
             execution_details=execution_details,
             context_details=context_details,
             step_details=step_details,

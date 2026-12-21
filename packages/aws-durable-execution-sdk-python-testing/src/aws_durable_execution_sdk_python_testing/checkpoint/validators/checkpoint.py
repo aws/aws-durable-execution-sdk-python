@@ -68,6 +68,18 @@ class CheckpointValidator:
         OperationType.EXECUTION: VALID_ACTIONS_FOR_EXECUTION,
     }
 
+    # Updates that may follow a START of the same operation in one request.
+    _CLOSING_ACTIONS_AFTER_START: ClassVar[
+        dict[OperationType, frozenset[OperationAction]]
+    ] = {
+        OperationType.STEP: frozenset(
+            {OperationAction.SUCCEED, OperationAction.FAIL, OperationAction.RETRY}
+        ),
+        OperationType.CONTEXT: frozenset(
+            {OperationAction.SUCCEED, OperationAction.FAIL}
+        ),
+    }
+
     @staticmethod
     def validate_input(updates: list[OperationUpdate], execution: Execution) -> None:
         """Perform validation on the given input based on the current state."""
@@ -233,6 +245,8 @@ class CheckpointValidator:
 
         Validate that any provided parentId is valid, and also validate no duplicate operation is being
         updated at the same time (unless it is a STEP/CONTEXT starting + performing one more non-START action).
+        A second update that closes or retries a STEP, or closes a CONTEXT,
+        must keep the operation type of the START.
         """
         operations_started: MutableMapping[str, OperationUpdate] = {}
         last_updates_seen: MutableMapping[str, OperationUpdate] = {}
@@ -245,6 +259,20 @@ class CheckpointValidator:
                     "Cannot checkpoint multiple operations with the same ID."
                 )
                 raise InvalidParameterValueException(msg_duplicate)
+
+            started: OperationUpdate | None = operations_started.get(
+                update.operation_id
+            )
+            if (
+                started is not None
+                and update.action
+                in CheckpointValidator._CLOSING_ACTIONS_AFTER_START.get(
+                    update.operation_type, frozenset()
+                )
+                and update.operation_type != started.operation_type
+            ):
+                msg_type: str = "Inconsistent operation type."
+                raise InvalidParameterValueException(msg_type)
 
             if not CheckpointValidator._is_valid_parent_for_update(
                 execution, update, operations_started

@@ -1,4 +1,4 @@
-"""Protect the Core compatibility boundary for empty-error persistence."""
+"""Protect the Core version the testing library requires."""
 
 from pathlib import Path
 import tomllib
@@ -8,7 +8,7 @@ import pytest
 
 
 @pytest.mark.parametrize("dependency_source", ["runtime", "test"])
-def test_core_dependency_requires_empty_error_preservation(
+def test_core_dependency_requires_status_based_replay_children(
     dependency_source: str,
 ) -> None:
     package_root = Path(__file__).resolve().parents[1]
@@ -22,7 +22,8 @@ def test_core_dependency_requires_empty_error_preservation(
     }
     core = requirements["aws-durable-execution-sdk-python"]
 
-    # These are fixed compatibility fixtures, not the current release versions.
-    # Core 3.0.1 loses empty errors on reload; Core 3.0.2 first preserves them.
-    assert not core.specifier.contains("3.0.1")
-    assert core.specifier.contains("3.0.2")
+    # These are fixed fixtures, not the current release versions. Core 3.2.1
+    # is the first release whose Operation serializer reports ReplayChildren
+    # by the context's status; Core 3.2.0 omits a completed context's false.
+    assert not core.specifier.contains("3.2.0")
+    assert core.specifier.contains("3.2.1")

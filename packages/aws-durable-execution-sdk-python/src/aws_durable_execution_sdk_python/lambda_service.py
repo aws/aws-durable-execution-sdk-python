@@ -984,9 +984,18 @@ class Operation:
             }
             if self.context_details.error:
                 context_dict["Error"] = self.context_details.error.to_dict()
-            if self.context_details.replay_children:
+            # A context reports whether its children are kept only once it
+            # has closed, and then always as an explicit Boolean.
+            if self.status is not OperationStatus.STARTED:
                 context_dict["ReplayChildren"] = self.context_details.replay_children
             result["ContextDetails"] = context_dict
+        elif (
+            self.operation_type is OperationType.CONTEXT
+            and self.status is not OperationStatus.STARTED
+        ):
+            # A closed context without details kept no children. It reports
+            # the same fields as a context whose details are empty.
+            result["ContextDetails"] = {"Result": None, "ReplayChildren": False}
         if self.step_details:
             step_dict: MutableMapping[str, Any] = {"Attempt": self.step_details.attempt}
             if self.step_details.next_attempt_timestamp:

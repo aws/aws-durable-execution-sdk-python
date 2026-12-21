@@ -396,31 +396,49 @@ def test_create_wait_details_non_wait_type():
     assert result is None
 
 
-def test_translate_update_to_operation_with_current_operation():
+@pytest.mark.parametrize(
+    "update",
+    [
+        OperationUpdate(
+            operation_id="stored-id",
+            operation_type=OperationType.CONTEXT,
+            action=OperationAction.SUCCEED,
+        ),
+        OperationUpdate(
+            operation_id="other-id",
+            operation_type=OperationType.STEP,
+            action=OperationAction.SUCCEED,
+            parent_id="other-parent",
+            name="other-name",
+            sub_type="other-subtype",
+        ),
+    ],
+    ids=["identity-omitted", "identity-conflicting"],
+)
+def test_translate_update_to_operation_keeps_the_stored_identity(update):
+    """Only the update that creates an operation decides its identity."""
     processor = MockProcessor()
     start_time = datetime.datetime.now(tz=datetime.UTC) - timedelta(minutes=5)
-    current_op = Mock()
-    current_op.start_timestamp = start_time
-
-    update = OperationUpdate(
-        operation_id="test-id",
-        operation_type=OperationType.STEP,
-        action=OperationAction.START,
-        parent_id="parent-id",
-        name="test-operation",
-        sub_type="test-subtype",
+    current_op = Operation(
+        operation_id="stored-id",
+        operation_type=OperationType.CONTEXT,
+        status=OperationStatus.STARTED,
+        parent_id="stored-parent",
+        name="stored-name",
+        start_timestamp=start_time,
+        sub_type="stored-subtype",
     )
 
-    result = processor.translate_update(update, current_op, OperationStatus.STARTED)
+    result = processor.translate_update(update, current_op, OperationStatus.SUCCEEDED)
 
-    assert isinstance(result, Operation)
-    assert result.operation_id == "test-id"
-    assert result.parent_id == "parent-id"
-    assert result.name == "test-operation"
+    assert result.operation_id == "stored-id"
+    assert result.operation_type is OperationType.CONTEXT
+    assert result.sub_type == "stored-subtype"
+    assert result.name == "stored-name"
+    assert result.parent_id == "stored-parent"
     assert result.start_timestamp == start_time
-    assert result.operation_type == OperationType.STEP
-    assert result.status == OperationStatus.STARTED
-    assert result.sub_type == "test-subtype"
+    assert result.status is OperationStatus.SUCCEEDED
+    assert result.end_timestamp is not None
 
 
 def test_translate_update_to_operation_without_current_operation():

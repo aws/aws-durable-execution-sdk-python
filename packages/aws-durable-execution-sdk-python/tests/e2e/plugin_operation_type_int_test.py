@@ -123,10 +123,21 @@ def test_builtin_operation_categories_survive_suspend_and_replay() -> None:
     assert {info.sub_type for info in plugin.operation_starts} == set(expected)
     assert {info.sub_type for info in plugin.operation_ends} == set(expected)
 
-    # The final replay starts with every earlier operation checkpointed,
-    # including the execution root, whose service record has no subtype.
+    # The final replay starts with the operations Lambda returns: the
+    # execution root, whose service record has no subtype, and every
+    # earlier operation outside a completed context. The map, the parallel
+    # and the wait-for-callback contexts completed without ReplayChildren,
+    # so the operations inside them are not returned.
+    inside_completed_contexts: set[str] = {
+        OperationSubType.MAP_ITERATION,
+        OperationSubType.PARALLEL_BRANCH,
+        OperationSubType.CALLBACK,
+    }
     replay_operations = plugin.invocation_starts[-1].operations.values()
-    assert {info.sub_type for info in replay_operations} == {*expected, None}
+    assert {info.sub_type for info in replay_operations} == {
+        *expected,
+        None,
+    } - inside_completed_contexts
     all_infos: list[OperationInfo] = [
         *plugin.operation_starts,
         *plugin.operation_ends,
