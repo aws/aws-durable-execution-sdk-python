@@ -2277,7 +2277,9 @@ def test_operation_id_determinism_across_shuffles():
 
         executor_context._create_step_id_for_logical_step = create_step_id
 
-        def create_child_context(operation_id, *, is_virtual=False):
+        def create_child_context(
+            operation_id, *, is_virtual=False, logical_operation_id=None
+        ):
             child_ctx = Mock()
             child_ctx.is_replaying.return_value = False
             child_ctx.state = execution_state
@@ -2661,7 +2663,7 @@ def test_executor_exits_early_with_min_successful():
     executor_context._create_step_id_for_logical_step = lambda idx: f"step_{idx}"
     executor_context._parent_id = "parent"  # noqa: SLF001
 
-    def create_child_context(op_id, *, is_virtual=False):
+    def create_child_context(op_id, *, is_virtual=False, logical_operation_id=None):
         child = Mock()
         child.state = execution_state
         child.state.wrap_user_function = lambda func, *args, **kwargs: func
@@ -2736,8 +2738,10 @@ def test_executor_returns_with_incomplete_branches():
     executor_context = Mock()
     executor_context._create_step_id_for_logical_step = lambda idx: f"step_{idx}"
     executor_context._parent_id = "parent"  # noqa: SLF001
-    executor_context.create_child_context = lambda op_id, *, is_virtual=False: Mock(
-        state=execution_state
+    executor_context.create_child_context = (
+        lambda op_id, *, is_virtual=False, logical_operation_id=None: Mock(
+            state=execution_state
+        )
     )
 
     result = executor.execute(execution_state, executor_context)
@@ -2798,8 +2802,10 @@ def test_executor_returns_before_slow_branch_completes():
     executor_context = Mock()
     executor_context._create_step_id_for_logical_step = lambda idx: f"step_{idx}"
     executor_context._parent_id = "parent"  # noqa: SLF001
-    executor_context.create_child_context = lambda op_id, *, is_virtual=False: Mock(
-        state=execution_state
+    executor_context.create_child_context = (
+        lambda op_id, *, is_virtual=False, logical_operation_id=None: Mock(
+            state=execution_state
+        )
     )
 
     result = executor.execute(execution_state, executor_context)
@@ -3505,7 +3511,7 @@ def _make_executor_mocks():
     executor_context._create_step_id_for_logical_step = lambda idx: f"step_{idx}"
     executor_context._parent_id = "parent"  # noqa: SLF001
 
-    def create_child_context(op_id, *, is_virtual=False):
+    def create_child_context(op_id, *, is_virtual=False, logical_operation_id=None):
         child_context = Mock(state=execution_state)
         child_context.is_replaying.return_value = False
         return child_context

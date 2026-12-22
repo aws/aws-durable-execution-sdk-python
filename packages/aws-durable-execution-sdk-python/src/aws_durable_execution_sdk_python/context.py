@@ -131,6 +131,7 @@ class _OperationReplayState:
 
     operation_identifier: OperationIdentifier
     replay_status: ReplayStatus
+    logical_operation_id: str | None = None
 
 
 def durable_step(
@@ -349,6 +350,7 @@ class DurableContext(DurableContextProtocol):
         logger: Logger | None = None,
         step_id_prefix: str | None = None,
         replay_status: ReplayStatus = ReplayStatus.NEW,
+        logical_operation_id: str | None = None,
     ) -> None:
         self.state: ExecutionState = state
         self.execution_context: ExecutionContext = execution_context
@@ -360,11 +362,17 @@ class DurableContext(DurableContextProtocol):
         self._step_id_prefix: str | None = (
             step_id_prefix if step_id_prefix is not None else parent_id
         )
+        # A child's logical id is the parent's logical id plus the counter, so
+        # it never contains a hashed ancestor id. Operation ids still hash the
+        # hashed prefix, so checkpoint ids do not change.
         self._operation_id_namespace: OperationIdNamespace = OperationIdNamespace(
-            self._step_id_prefix
+            self._step_id_prefix, logical_operation_id
         )
         # cached at construction to make invariant even if parent/prefix mutates.
         self._is_virtual: bool = self._parent_id != self._step_id_prefix
+        # The un-hashed logical id of the operation that owns this context.
+        # DAG task IDs use it as their scope.
+        self._logical_operation_id: str | None = logical_operation_id
         self._step_counter: OrderedCounter = OrderedCounter()
 
         # Replay status is tracked per-context.
@@ -427,6 +435,7 @@ class DurableContext(DurableContextProtocol):
         *,
         is_virtual: bool = False,
         replay_status: ReplayStatus | None = None,
+        logical_operation_id: str | None = None,
     ) -> DurableContext:
         """Create a child context for the given operation.
 
@@ -441,6 +450,8 @@ class DurableContext(DurableContextProtocol):
             replay_status: The replay status for the child. An explicit-ID
                 operation passes its own checkpoint-derived status. A normal
                 operation inherits this context's current status.
+            logical_operation_id: The un-hashed logical id of the child's
+                operation. DAG task IDs use it as their scope.
 
         Returns:
             A new `DurableContext` child for the current context.
@@ -475,6 +486,7 @@ class DurableContext(DurableContextProtocol):
                     parent_id=child_parent_id,
                 )
             ),
+            logical_operation_id=logical_operation_id,
         )
 
     # endregion factories
@@ -708,8 +720,12 @@ class DurableContext(DurableContextProtocol):
         is_virtual: bool = False,
     ) -> Iterator[_OperationReplayState]:
         """Allocate a counter-backed operation and yield its replay state."""
+        step: int = self._step_counter.increment()
+        logical_operation_id: str = (
+            self._operation_id_namespace.create_logical_id_for_step(step)
+        )
         operation_identifier = OperationIdentifier(
-            operation_id=self._create_step_id(),
+            operation_id=self._create_step_id_for_logical_step(step),
             sub_type=sub_type,
             parent_id=self._parent_id,
             name=name,
@@ -718,7 +734,9 @@ class DurableContext(DurableContextProtocol):
         with self._replay_aware(
             operation_identifier, is_virtual=is_virtual
         ) as replay_status:
-            yield _OperationReplayState(operation_identifier, replay_status)
+            yield _OperationReplayState(
+                operation_identifier, replay_status, logical_operation_id
+            )
 
     @contextmanager
     def _operation_replay_aware_for_explicit_id(
@@ -757,7 +775,9 @@ class DurableContext(DurableContextProtocol):
         with self._replay_aware_explicit(
             operation_identifier, replay_status, is_virtual=is_virtual
         ) as operation_replay_status:
-            yield _OperationReplayState(operation_identifier, operation_replay_status)
+            yield _OperationReplayState(
+                operation_identifier, operation_replay_status, operation_id
+            )
 
     @contextmanager
     def _operation_replay_aware_for(
@@ -970,6 +990,7 @@ class DurableContext(DurableContextProtocol):
                 replay_status=(
                     replay_state.replay_status if explicit_id is not None else None
                 ),
+                logical_operation_id=replay_state.logical_operation_id,
             )
 
             def map_in_child_context() -> BatchResult[R]:
@@ -984,7 +1005,9 @@ class DurableContext(DurableContextProtocol):
                     execution_state=self.state,
                     map_context=map_context,
                     operation_identifier=operation_identifier,
-                    operation_id_namespace=OperationIdNamespace(operation_id),
+                    operation_id_namespace=OperationIdNamespace(
+                        operation_id, replay_state.logical_operation_id
+                    ),
                 )
 
             return child_handler(
@@ -1060,6 +1083,7 @@ class DurableContext(DurableContextProtocol):
                 replay_status=(
                     replay_state.replay_status if explicit_id is not None else None
                 ),
+                logical_operation_id=replay_state.logical_operation_id,
             )
 
             def parallel_in_child_context() -> BatchResult[T]:
@@ -1073,7 +1097,9 @@ class DurableContext(DurableContextProtocol):
                     execution_state=self.state,
                     parallel_context=parallel_context,
                     operation_identifier=operation_identifier,
-                    operation_id_namespace=OperationIdNamespace(operation_id),
+                    operation_id_namespace=OperationIdNamespace(
+                        operation_id, replay_state.logical_operation_id
+                    ),
                 )
 
             return child_handler(
@@ -1189,6 +1215,7 @@ class DurableContext(DurableContextProtocol):
                             if explicit_id is not None
                             else None
                         ),
+                        logical_operation_id=replay_state.logical_operation_id,
                     )
                 )
 

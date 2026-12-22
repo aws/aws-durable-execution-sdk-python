@@ -706,7 +706,11 @@ class ConcurrentExecutor(Generic[CallableType, ResultType]):
         is_virtual: bool = self.nesting_type is NestingType.FLAT
 
         child_context: DurableContext = executor_context.create_child_context(
-            operation_id, is_virtual=is_virtual
+            operation_id,
+            is_virtual=is_virtual,
+            logical_operation_id=(
+                self.operation_id_namespace.create_logical_id_for_step(executable.index)
+            ),
         )
         # For NESTED this is for branch's START/SUCCEED/FAIL checkpoints (not the children of the branch).
         # For FLAT `child_handler` skips checkpoints, so not used.
