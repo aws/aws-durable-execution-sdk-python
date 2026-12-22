@@ -10,14 +10,10 @@ from __future__ import annotations
 
 import re
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Generic, NoReturn, TypeVar, cast
 
-from aws_durable_execution_sdk_python.config import (
-    CompletionConfig,
-    NestingType,
-    StepConfig,
-)
+from aws_durable_execution_sdk_python.config import NestingType, StepConfig
 from aws_durable_execution_sdk_python.context import DurableContext
 from aws_durable_execution_sdk_python.exceptions import (
     ChildContextError,
@@ -59,12 +55,10 @@ class DagConfig:
     Args:
         max_concurrency: Maximum number of task operations running at once.
             Defaults to 40 when omitted. Values below 1 are invalid.
-        completion_config: Early-completion rules.
-        nesting: Default nesting for map and parallel tasks.
+        nesting: Default nesting for map tasks.
     """
 
     max_concurrency: int | None = None
-    completion_config: CompletionConfig = field(default_factory=CompletionConfig)
     nesting: NestingType = NestingType.NESTED
 
 
