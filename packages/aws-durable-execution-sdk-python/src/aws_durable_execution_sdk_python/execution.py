@@ -343,7 +343,10 @@ def durable_execution(
             ),
         )
 
+        handler_error: Exception | None = None
+
         def invoke_handler() -> MutableMapping[str, Any]:
+            nonlocal handler_error
             output: MutableMapping[str, Any]
 
             logger.debug(
@@ -351,7 +354,12 @@ def durable_execution(
             )
             try:
                 # Background checkpointing errors will propagate through CompletionEvent.wait() as BackgroundThreadError
-                result = func(input_event, durable_context)
+                try:
+                    result = func(input_event, durable_context)
+                except Exception as error:
+                    # SuspendExecution is a BaseException, not a handler failure.
+                    handler_error = error
+                    raise
 
                 # done with userland
                 logger.debug(
@@ -599,6 +607,17 @@ def durable_execution(
                         )
                     output = _apply_late_checkpoint_failure(output, execution_state)
                     completed = DurableExecutionInvocationOutput.from_dict(output)
+                    # Revocation strips the error from the service response, but
+                    # invocation observers still need the handler failure.
+                    if (
+                        configured_plugins
+                        and completed.status == InvocationStatus.PENDING
+                        and handler_error is not None
+                    ):
+                        completed = DurableExecutionInvocationOutput(
+                            status=InvocationStatus.PENDING,
+                            error=ErrorObject.from_exception(handler_error),
+                        )
                 except BaseException as error:
                     # Every started plugin gets its End hook, including when
                     # cancellation or a thread-control exception escapes. The
