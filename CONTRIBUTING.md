@@ -72,7 +72,7 @@ hatch run dev-examples:test    # run examples tests only
 
 ### Installed package compatibility testing
 
-Build the core and OTel distributions with `hatch build` in each package, then run
+Build the core, OTel and testing distributions with `hatch build` in each package, then run
 these commands from the repository root:
 
 ```bash
@@ -83,8 +83,8 @@ hatch run test-pypi-examples:test     # examples against the published core
 
 The wheel lanes have no editable workspace members. They verify installed source
 bytes and artifact hashes before exercising public handlers. OTel 2 requires
-core 3.x and its per-invocation factory API. Publish core first; building both
-wheels lets CI validate the coordinated pair before core 3 is available on PyPI.
+core 3.x and its per-invocation factory API. Both lanes install the local core and
+testing wheels. Only the current lane installs the local OTel wheel.
 The legacy-plugin lane verifies that core 3 clearly rejects actual released
 OTel 1.x plugin instances and entry points. Workspace tests cover the complete
 current implementation with `hatch run dev-otel:test`.

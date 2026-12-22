@@ -1,7 +1,7 @@
 """Verify the factory migration boundary against a real installed OTel 1 wheel.
 
 Run with ``hatch run test-wheel-otel-legacy:test``. Its installer verifies the
-current core artifact; OTel 1.0.0 is the fixed legacy compatibility fixture.
+current core and testing wheels. OTel 1.0.0 is the legacy compatibility fixture.
 """
 
 from importlib.metadata import version
