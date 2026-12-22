@@ -103,6 +103,8 @@ class TaskHandle(Generic[T]):
         Experimental; may change or be removed in a future release.
         """
         self._dag._require_open()  # noqa: SLF001
+        for dep in deps:
+            self._dag._validate_dependency(dep)  # noqa: SLF001
         self._after = (*self._after, *deps)
         return self
 
@@ -149,11 +151,9 @@ class DagContext:
         context: DurableContext,
         *,
         name: str,
-        config: DagConfig,
     ) -> None:
         self._context: DurableContext = context
         self._name: str = name
-        self._config: DagConfig = config
         self._closed: bool = False
         self._handles: list[TaskHandle[Any]] = []
         self._handle_set: set[TaskHandle[Any]] = set()
@@ -236,13 +236,6 @@ class DagContext:
             start,
             run_if=run_if,
         )
-
-    def _validate_registration(self) -> None:
-        for handle in self._handles:
-            for dep in handle._after:  # noqa: SLF001
-                self._validate_dependency(dep)
-
-        self._validate_acyclic()
 
     def _validate_acyclic(self) -> None:
         indegree: dict[TaskHandle[Any], int] = dict.fromkeys(self._handles, 0)
@@ -341,13 +334,14 @@ def dag(
     error leaves the DAG in a state the SDK does not check. Cycle detection
     runs when ``register`` returns.
     """
-    dag_config: DagConfig = config or DagConfig()
+    # The scheduler reads config. Until it exists, config is not stored.
+    del config
 
     def body(child_context: DurableContext) -> NoReturn:
-        d = DagContext(child_context, name=name, config=dag_config)
+        d = DagContext(child_context, name=name)
         try:
             register(d)
-            d._validate_registration()  # noqa: SLF001
+            d._validate_acyclic()  # noqa: SLF001
         finally:
             d._closed = True  # noqa: SLF001
         msg = "DAG execution is not implemented yet."

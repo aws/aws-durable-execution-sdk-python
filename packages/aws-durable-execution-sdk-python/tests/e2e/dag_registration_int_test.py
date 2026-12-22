@@ -17,7 +17,6 @@ from aws_durable_execution_sdk_python.config import (
 )
 from aws_durable_execution_sdk_python.context import DurableContext
 from aws_durable_execution_sdk_python.dag import (
-    DagConfig,
     DagContext,
     TaskHandle,
     _DagNotImplementedError,
@@ -65,7 +64,6 @@ def _open_dag() -> DagContext:
     return DagContext(
         SimpleNamespace(_logical_operation_id="1"),  # type: ignore[arg-type]
         name="test_dag",
-        config=DagConfig(),
     )
 
 
@@ -716,6 +714,30 @@ def test_start_runs_operation_under_handle_task_id() -> None:
 
 
 def test_after_rejects_foreign_handle() -> None:
+    captured: dict[str, Any] = {}
+    seen: list[type[BaseException]] = []
+
+    def register(d: DagContext) -> None:
+        first = d.step(lambda _deps, _ctx: 1, name="first")
+        captured["second"] = d.step(lambda _deps, _ctx: 2, name="second")
+        try:
+            captured["second"].after(first, _foreign_handle())
+        except DagForeignDependencyError as e:
+            seen.append(type(e))
+
+    def handler(_event: Any, context: Any) -> None:
+        with pytest.raises(ChildContextError) as exc_info:
+            dag(context, register, name="test_dag")
+        _assert_registration_reached_scheduler(exc_info)
+
+    result = _run(handler)
+
+    assert result.status is InvocationStatus.SUCCEEDED
+    assert seen == [DagForeignDependencyError]
+    assert captured["second"]._after == ()  # noqa: SLF001
+
+
+def test_uncaught_after_foreign_handle_fails_dag() -> None:
     def register(d: DagContext) -> None:
         a = d.step(lambda _deps, _ctx: 1, name="a")
         a.after(_foreign_handle())

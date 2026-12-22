@@ -58,7 +58,6 @@ def _open_dag() -> DagContext:
     return DagContext(
         SimpleNamespace(_logical_operation_id="1"),  # type: ignore[arg-type]
         name="test_dag",
-        config=DagConfig(),
     )
 
 
@@ -193,6 +192,15 @@ def test_task_rejects_registration_after_close() -> None:
     assert d._handles == []  # noqa: SLF001
 
 
+def test_step_stores_run_if_on_handle() -> None:
+    def run_if(_deps: Deps) -> bool:
+        return True
+
+    handle = _open_dag().step(lambda _deps, _ctx: 1, name="task", run_if=run_if)
+
+    assert handle._run_if is run_if  # noqa: SLF001
+
+
 def test_nested_logical_id_does_not_contain_hashed_ancestor() -> None:
     root = OperationIdNamespace()
     child = OperationIdNamespace(root.create_id_for_step(1), "1")
@@ -207,7 +215,7 @@ def test_caught_registration_error_does_not_stop_registration() -> None:
     with pytest.raises(DagDuplicateTaskError):
         d.step(lambda _deps, _ctx: 2, name="same")
 
-    d._validate_registration()  # noqa: SLF001
+    d._validate_acyclic()  # noqa: SLF001
 
     assert len(d._handles) == 1  # noqa: SLF001
 
