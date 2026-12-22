@@ -8,7 +8,14 @@ from typing import Any
 
 import pytest
 
-from aws_durable_execution_sdk_python.config import Duration, StepConfig
+from aws_durable_execution_sdk_python.config import (
+    Duration,
+    MapConfig,
+    NestingType,
+    ParallelConfig,
+    StepConfig,
+)
+from aws_durable_execution_sdk_python.context import DurableContext
 from aws_durable_execution_sdk_python.dag import (
     DagConfig,
     DagContext,
@@ -318,8 +325,10 @@ def test_late_registration_error_type_is_rebuilt_on_replay() -> None:
 
     result = _run(handler)
 
-    assert result.status is InvocationStatus.SUCCEEDED
-    assert seen == [DagRegistrationClosedError, DagRegistrationClosedError]
+    assert result.status is InvocationStatus.FAILED
+    assert seen == [DagRegistrationClosedError]
+    assert result.error is not None
+    assert type(result.error.to_durable_operation_error()) is DagRegistrationClosedError
 
 
 def test_late_registration_from_stored_reference_fails_live() -> None:
@@ -363,8 +372,10 @@ def test_late_registration_from_stored_reference_fails_on_replay() -> None:
 
     result = _run(handler)
 
-    assert result.status is InvocationStatus.SUCCEEDED
-    assert seen == [DagRegistrationClosedError, DagRegistrationClosedError]
+    assert result.status is InvocationStatus.FAILED
+    assert seen == [DagRegistrationClosedError]
+    assert result.error is not None
+    assert type(result.error.to_durable_operation_error()) is DagRegistrationClosedError
 
 
 def test_caught_late_registration_error_still_fails_execution() -> None:
@@ -382,6 +393,32 @@ def test_caught_late_registration_error_still_fails_execution() -> None:
             captured["d"].step(lambda _deps, _ctx: 2, name="late")
         except DagRegistrationClosedError:
             seen.append("caught")
+        return "done"
+
+    result = _run(handler)
+
+    assert seen == ["caught"]
+    assert result.status is InvocationStatus.FAILED
+    assert result.error is not None
+    assert type(result.error.to_durable_operation_error()) is DagRegistrationClosedError
+
+
+def test_caught_late_registration_error_fails_when_invocation_suspends() -> None:
+    captured: dict[str, Any] = {}
+    seen: list[str] = []
+
+    def register(d: DagContext) -> None:
+        captured["d"] = d
+        d.step(lambda _deps, _ctx: 1, name="a")
+
+    def handler(_event: Any, context: Any) -> str:
+        with pytest.raises(ChildContextError):
+            dag(context, register, name="test_dag")
+        try:
+            captured["d"].step(lambda _deps, _ctx: 2, name="late")
+        except DagRegistrationClosedError:
+            seen.append("caught")
+        context.wait(Duration.from_seconds(1), name="tail")
         return "done"
 
     result = _run(handler)
@@ -464,6 +501,145 @@ def test_dag_in_dag_uses_unhashed_logical_chain() -> None:
     assert handle.task_id == _hashed("1-1-DAG_NODE_T_a")
     started = next(op for op in result.operations if op.name == "a")
     assert started.operation_id == handle.task_id
+
+
+def _register_container_task(captured: dict[str, Any]) -> Any:
+    def register(d: DagContext) -> None:
+        captured["d"] = d
+        captured["handle"] = d.step(lambda _deps, _ctx: 1, name="a")
+
+    return register
+
+
+def _assert_container_dag_ids(
+    captured: dict[str, Any],
+    logical_container_id: str,
+    operation_container_id: str,
+) -> None:
+    branch_operation_id = _hashed(f"{operation_container_id}-0")
+    assert captured["branch_step_prefix"] == branch_operation_id
+    assert captured["dag_step_prefix"] == _hashed(f"{branch_operation_id}-1")
+    assert captured["d"]._logical_dag_id == f"{logical_container_id}-0-1"  # noqa: SLF001
+    handle = captured["handle"]
+    assert handle.logical_id == f"{logical_container_id}-0-1-DAG_NODE_T_a"
+    assert handle.task_id == _hashed(f"{logical_container_id}-0-1-DAG_NODE_T_a")
+
+
+@pytest.mark.parametrize("nesting_type", [NestingType.NESTED, NestingType.FLAT])
+def test_dag_in_map_uses_unhashed_logical_chain(
+    nesting_type: NestingType,
+) -> None:
+    captured: dict[str, Any] = {}
+
+    def run_item(child: Any, _item: Any, _index: int, _items: Any) -> int:
+        captured["branch_step_prefix"] = child._step_id_prefix  # noqa: SLF001
+        with pytest.raises(ChildContextError):
+            dag(child, _register_container_task(captured), name="inner")
+        captured["dag_step_prefix"] = captured["d"]._context._step_id_prefix  # noqa: SLF001
+        return 1
+
+    def handler(_event: Any, context: Any) -> str:
+        context.map([0], run_item, config=MapConfig(nesting_type=nesting_type))
+        return "done"
+
+    result = _run(handler)
+
+    assert result.status is InvocationStatus.SUCCEEDED
+    _assert_container_dag_ids(captured, "1", _hashed("1"))
+
+
+@pytest.mark.parametrize("nesting_type", [NestingType.NESTED, NestingType.FLAT])
+def test_dag_in_parallel_uses_unhashed_logical_chain(
+    nesting_type: NestingType,
+) -> None:
+    captured: dict[str, Any] = {}
+
+    def run_branch(child: Any) -> int:
+        captured["branch_step_prefix"] = child._step_id_prefix  # noqa: SLF001
+        with pytest.raises(ChildContextError):
+            dag(child, _register_container_task(captured), name="inner")
+        captured["dag_step_prefix"] = captured["d"]._context._step_id_prefix  # noqa: SLF001
+        return 1
+
+    def handler(_event: Any, context: Any) -> str:
+        context.parallel([run_branch], config=ParallelConfig(nesting_type=nesting_type))
+        return "done"
+
+    result = _run(handler)
+
+    assert result.status is InvocationStatus.SUCCEEDED
+    _assert_container_dag_ids(captured, "1", _hashed("1"))
+
+
+@pytest.mark.parametrize("operation", ["map", "parallel"])
+def test_container_context_carries_logical_id(
+    operation: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    created: dict[str, str | None] = {}
+    original = DurableContext.create_child_context
+
+    def spy(self: DurableContext, operation_id: str, **kwargs: Any) -> Any:
+        created[operation_id] = kwargs.get("logical_operation_id")
+        return original(self, operation_id, **kwargs)
+
+    monkeypatch.setattr(DurableContext, "create_child_context", spy)
+
+    def handler(_event: Any, context: Any) -> str:
+        if operation == "map":
+            context.map([0], lambda _c, _i, _x, _y: 1)
+        else:
+            context.parallel([lambda _c: 1])
+        return "done"
+
+    result = _run(handler)
+
+    assert result.status is InvocationStatus.SUCCEEDED
+    assert created[_hashed("1")] == "1"
+    assert created[_hashed(f"{_hashed('1')}-0")] == "1-0"
+
+
+def test_dag_in_explicit_id_map_uses_caller_logical_chain() -> None:
+    captured: dict[str, Any] = {}
+
+    def run_item(child: Any, _item: Any, _index: int, _items: Any) -> int:
+        captured["branch_step_prefix"] = child._step_id_prefix  # noqa: SLF001
+        with pytest.raises(ChildContextError):
+            dag(child, _register_container_task(captured), name="inner")
+        captured["dag_step_prefix"] = captured["d"]._context._step_id_prefix  # noqa: SLF001
+        return 1
+
+    def handler(_event: Any, context: Any) -> str:
+        context._map_with_explicit_id(  # noqa: SLF001
+            "container", [0], run_item, name="map"
+        )
+        return "done"
+
+    result = _run(handler)
+
+    assert result.status is InvocationStatus.SUCCEEDED
+    _assert_container_dag_ids(captured, "container", _hashed("container"))
+
+
+def test_dag_in_explicit_id_parallel_uses_caller_logical_chain() -> None:
+    captured: dict[str, Any] = {}
+
+    def run_branch(child: Any) -> int:
+        captured["branch_step_prefix"] = child._step_id_prefix  # noqa: SLF001
+        with pytest.raises(ChildContextError):
+            dag(child, _register_container_task(captured), name="inner")
+        captured["dag_step_prefix"] = captured["d"]._context._step_id_prefix  # noqa: SLF001
+        return 1
+
+    def handler(_event: Any, context: Any) -> str:
+        context._parallel_with_explicit_id(  # noqa: SLF001
+            "container", [run_branch], name="parallel"
+        )
+        return "done"
+
+    result = _run(handler)
+
+    assert result.status is InvocationStatus.SUCCEEDED
+    _assert_container_dag_ids(captured, "container", _hashed("container"))
 
 
 def test_retained_handle_mutations_fail_after_registration_closes() -> None:

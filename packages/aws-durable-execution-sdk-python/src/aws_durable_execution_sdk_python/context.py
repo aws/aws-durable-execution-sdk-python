@@ -990,6 +990,7 @@ class DurableContext(DurableContextProtocol):
                 replay_status=(
                     replay_state.replay_status if explicit_id is not None else None
                 ),
+                logical_operation_id=replay_state.logical_operation_id,
             )
 
             def map_in_child_context() -> BatchResult[R]:
@@ -1004,7 +1005,9 @@ class DurableContext(DurableContextProtocol):
                     execution_state=self.state,
                     map_context=map_context,
                     operation_identifier=operation_identifier,
-                    operation_id_namespace=OperationIdNamespace(operation_id),
+                    operation_id_namespace=OperationIdNamespace(
+                        operation_id, replay_state.logical_operation_id
+                    ),
                 )
 
             return child_handler(
@@ -1080,6 +1083,7 @@ class DurableContext(DurableContextProtocol):
                 replay_status=(
                     replay_state.replay_status if explicit_id is not None else None
                 ),
+                logical_operation_id=replay_state.logical_operation_id,
             )
 
             def parallel_in_child_context() -> BatchResult[T]:
@@ -1093,7 +1097,9 @@ class DurableContext(DurableContextProtocol):
                     execution_state=self.state,
                     parallel_context=parallel_context,
                     operation_identifier=operation_identifier,
-                    operation_id_namespace=OperationIdNamespace(operation_id),
+                    operation_id_namespace=OperationIdNamespace(
+                        operation_id, replay_state.logical_operation_id
+                    ),
                 )
 
             return child_handler(

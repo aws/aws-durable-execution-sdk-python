@@ -361,8 +361,11 @@ def durable_execution(
 
                 # An error recorded as execution-fatal fails the execution even
                 # when user code caught it.
-                if execution_state.execution_fatal_error is not None:
-                    raise execution_state.execution_fatal_error
+                fatal_error: BaseException | None = (
+                    execution_state.execution_fatal_error
+                )
+                if isinstance(fatal_error, BaseException):
+                    raise fatal_error
 
                 # The handler may finish while background checkpoint work is
                 # still running for async operations it did not await, such as
@@ -445,9 +448,20 @@ def durable_execution(
                     raise bg_error.source_exception from bg_error
 
             except SuspendExecution:
-                # User code suspended - stop background checkpointing thread
+                # User code suspended - stop background checkpointing thread.
+                # An error recorded as execution-fatal still fails the
+                # execution, even when user code caught it.
                 logger.debug("Suspending execution...")
-                output = DurableExecutionInvocationOutput.create_pending().to_dict()
+                suspend_fatal_error: BaseException | None = (
+                    execution_state.execution_fatal_error
+                )
+                if isinstance(suspend_fatal_error, BaseException):
+                    output = DurableExecutionInvocationOutput(
+                        status=InvocationStatus.FAILED,
+                        error=ErrorObject.from_exception(suspend_fatal_error),
+                    ).to_dict()
+                else:
+                    output = DurableExecutionInvocationOutput.create_pending().to_dict()
 
             except CheckpointError as e:
                 # Checkpoint system is broken - stop background thread and exit immediately.

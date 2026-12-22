@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 from types import SimpleNamespace
 from typing import Any, cast
+from unittest.mock import Mock
 
 import pytest
 
@@ -33,6 +34,8 @@ from aws_durable_execution_sdk_python.lambda_service import (
     ErrorObject,
     OperationSubType,
 )
+from aws_durable_execution_sdk_python.plugin import PluginExecutor
+from aws_durable_execution_sdk_python.state import ExecutionState
 from aws_durable_execution_sdk_python_testing.runner import (
     DurableFunctionTestRunner,
 )
@@ -229,6 +232,23 @@ def test_nested_logical_id_does_not_contain_hashed_ancestor() -> None:
 
     assert child.create_logical_id_for_step(1) == "1-1"
     assert child.create_id_for_step(1) == _hashed(f"{root.create_id_for_step(1)}-1")
+
+
+def test_execution_fatal_error_keeps_the_first_error() -> None:
+    state = ExecutionState(
+        durable_execution_arn="arn:test:execution/exec1",
+        initial_checkpoint_token="token",  # noqa: S106
+        operations={},
+        service_client=Mock(),
+        plugin_executor=PluginExecutor(plugins=None),
+    )
+    first = DagRegistrationClosedError("first")
+    second = DagCycleError("second")
+
+    state.record_execution_fatal_error(first)
+    state.record_execution_fatal_error(second)
+
+    assert state.execution_fatal_error is first
 
 
 def test_first_registration_error_is_raised_at_validation() -> None:
