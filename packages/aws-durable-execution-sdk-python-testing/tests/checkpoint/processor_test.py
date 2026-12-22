@@ -7,6 +7,7 @@ from unittest.mock import Mock, patch
 import pytest
 from aws_durable_execution_sdk_python.lambda_service import (
     CheckpointOutput,
+    ErrorObject,
     CheckpointUpdatedExecutionState,
     Operation,
     OperationAction,
@@ -55,6 +56,40 @@ def _make_processor_with_started_execution() -> tuple[
     store.save(execution)
     token = execution.get_new_checkpoint_token()
     return processor, store, execution, token
+
+
+@pytest.mark.parametrize("succeed", [True, False])
+def test_terminal_checkpoint_preserves_updates_without_returning_delta(succeed):
+    processor, store, execution, token = _make_processor_with_started_execution()
+    observer = Mock()
+    processor.add_execution_observer(observer)
+    step = OperationUpdate(
+        operation_id="accepted",
+        operation_type=OperationType.STEP,
+        action=OperationAction.START,
+    )
+    arn = execution.durable_execution_arn
+    error = ErrorObject.from_message("failed")
+    terminal = (
+        OperationUpdate.create_execution_succeed("done")
+        if succeed
+        else OperationUpdate.create_execution_fail(error)
+    )
+
+    response = processor.process_checkpoint(
+        checkpoint_token=token, updates=[step, terminal], client_token="request"
+    )
+
+    assert response.checkpoint_token is None
+    assert response.new_execution_state.operations == []
+    saved = store.load(arn)
+    assert "accepted" in saved.operation_last_touched_seq
+    assert saved.last_checkpoint.outbound_checkpoint_token is None
+    assert saved.last_checkpoint.operations == []
+    if succeed:
+        observer.on_completed.assert_called_once_with(arn, "done")
+    else:
+        observer.on_failed.assert_called_once_with(arn, error)
 
 
 def test_init():

@@ -110,6 +110,39 @@ def _step_start_update(op_id: str, name: str | None = None) -> OperationUpdate:
 # region: Empty-poll returns empty operations + new token
 
 
+@pytest.mark.parametrize("succeed", [True, False])
+def test_terminal_checkpoint_preserves_updates_without_returning_delta(succeed):
+    executor, store, execution, token = _make_executor_with_started_execution()
+    executor.on_completed = Mock()
+    executor.on_failed = Mock()
+    step = _step_start_update("accepted")
+    arn = execution.durable_execution_arn
+    error = ErrorObject.from_message("failed")
+    terminal = (
+        OperationUpdate.create_execution_succeed("done")
+        if succeed
+        else OperationUpdate.create_execution_fail(error)
+    )
+
+    response = executor.checkpoint_execution(
+        execution_arn=arn,
+        checkpoint_token=token,
+        updates=[step, terminal],
+        client_token="request",
+    )
+
+    assert response.checkpoint_token is None
+    assert response.new_execution_state.operations == []
+    saved = store.load(arn)
+    assert "accepted" in saved.operation_last_touched_seq
+    assert saved.last_checkpoint.outbound_checkpoint_token is None
+    assert saved.last_checkpoint.operations == []
+    if succeed:
+        executor.on_completed.assert_called_once_with(arn, "done")
+    else:
+        executor.on_failed.assert_called_once_with(arn, error)
+
+
 def test_empty_poll_returns_empty_operations_and_advances_token():
     """
     An empty-updates checkpoint MUST:
