@@ -229,6 +229,30 @@ def test_registration_closes_when_register_or_cycle_check_raises(
         captured["d"].step(lambda _deps, _ctx: 2, name="late")
 
 
+def test_registration_is_closed_when_cycle_check_runs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    closed_during_check: list[bool] = []
+
+    def record_closed(self: DagContext) -> None:
+        closed_during_check.append(self._closed)  # noqa: SLF001
+
+    monkeypatch.setattr(DagContext, "_validate_acyclic", record_closed)
+    child = SimpleNamespace(_logical_operation_id="1")
+    context = SimpleNamespace(
+        _run_in_child_context=lambda body, *_args: body(child),
+    )
+
+    with pytest.raises(_DagNotImplementedError):
+        dag_module.dag(
+            context,  # type: ignore[arg-type]
+            lambda d: d.step(lambda _deps, _ctx: 1, name="a"),
+            name="test_dag",
+        )
+
+    assert closed_during_check == [True]
+
+
 def test_step_stores_run_if_on_handle() -> None:
     def run_if(_deps: Deps) -> bool:
         return True

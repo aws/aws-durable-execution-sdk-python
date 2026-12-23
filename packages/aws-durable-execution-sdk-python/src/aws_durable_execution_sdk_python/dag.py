@@ -348,9 +348,9 @@ def dag(
         d = DagContext(child_context, name=name)
         try:
             register(d)
-            d._validate_acyclic()  # noqa: SLF001
         finally:
             d._closed = True  # noqa: SLF001
+        d._validate_acyclic()  # noqa: SLF001
         msg = "DAG execution is not implemented yet."
         raise _DagNotImplementedError(msg)
 
