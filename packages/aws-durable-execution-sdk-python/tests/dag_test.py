@@ -192,6 +192,43 @@ def test_task_rejects_registration_after_close() -> None:
     assert d._handles == []  # noqa: SLF001
 
 
+def _raise_in_register(d: DagContext) -> None:
+    d.step(lambda _deps, _ctx: 1, name="a")
+    msg = "register failed"
+    raise ValueError(msg)
+
+
+def _cycle_in_register(d: DagContext) -> None:
+    a = d.step(lambda _deps, _ctx: 1, name="a")
+    a.after(a)
+
+
+@pytest.mark.parametrize(
+    ("register", "error_type"),
+    [(_raise_in_register, ValueError), (_cycle_in_register, DagCycleError)],
+)
+def test_registration_closes_when_register_or_cycle_check_raises(
+    register: Any,
+    error_type: type[Exception],
+) -> None:
+    captured: dict[str, DagContext] = {}
+
+    def capture(d: DagContext) -> None:
+        captured["d"] = d
+        register(d)
+
+    child = SimpleNamespace(_logical_operation_id="1")
+    context = SimpleNamespace(
+        _run_in_child_context=lambda body, *_args: body(child),
+    )
+
+    with pytest.raises(error_type):
+        dag_module.dag(context, capture, name="test_dag")  # type: ignore[arg-type]
+
+    with pytest.raises(DagRegistrationClosedError):
+        captured["d"].step(lambda _deps, _ctx: 2, name="late")
+
+
 def test_step_stores_run_if_on_handle() -> None:
     def run_if(_deps: Deps) -> bool:
         return True

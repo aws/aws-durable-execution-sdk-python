@@ -54,7 +54,8 @@ class DagConfig:
 
     Args:
         max_concurrency: Maximum number of task operations running at once.
-            Defaults to 40 when omitted. Values below 1 are invalid.
+            Defaults to 40 when omitted. It must be a whole number of at
+            least 1.
         nesting: Default nesting for map tasks.
     """
 
@@ -95,6 +96,8 @@ class TaskHandle(Generic[T]):
         """Add ordering-only dependencies and return this handle.
 
         Experimental; may change or be removed in a future release.
+
+        Raises ``DagRegistrationClosedError`` after registration closes.
         """
         self._dag._require_open()  # noqa: SLF001
         for dep in deps:
@@ -134,10 +137,16 @@ class DagContext:
     the task receives. An operation on an outer context is a developer error.
     The SDK does not check for it.
 
-    Do not keep the DAG context after ``register`` returns. A task method
-    called after that throws ``DagRegistrationClosedError``. Do not catch
-    errors from DAG task methods inside ``register``. A caught registration
-    error leaves the DAG in a state the SDK does not check.
+    Do not keep the DAG context or a task handle for registration after
+    ``register`` returns. A task method or ``after`` called after that throws
+    ``DagRegistrationClosedError``. Do not catch errors from DAG task methods
+    inside ``register``. A caught registration error leaves the DAG in a state
+    the SDK does not check.
+
+    A task name has 1 to 100 characters from ``A-Z``, ``a-z``, ``0-9``, and
+    ``_``, and does not contain ``DAG_NODE_T_``. Map a name built from an ID
+    such as a UUID or an ARN to these characters. The mapping must not give two
+    IDs the same name.
     """
 
     def __init__(
@@ -322,11 +331,15 @@ def dag(
     ``d`` and the context that the task receives. An operation on an outer
     context is a developer error. The SDK does not check for it.
 
-    Do not keep the DAG context after ``register`` returns. A task method
-    called after that throws ``DagRegistrationClosedError``. Do not catch
-    errors from DAG task methods inside ``register``. A caught registration
-    error leaves the DAG in a state the SDK does not check. Cycle detection
-    runs when ``register`` returns.
+    Do not keep the DAG context or a task handle for registration after
+    ``register`` returns. A task method or ``after`` called after that throws
+    ``DagRegistrationClosedError``. Do not catch errors from DAG task methods
+    inside ``register``. A caught registration error leaves the DAG in a state
+    the SDK does not check. Cycle detection runs when ``register`` returns.
+
+    A DAG registration error reaches the caller with its own type. Any other
+    error that ``register`` raises reaches the caller as the native
+    ``ChildContextError``, as with ``run_in_child_context``.
     """
     # The scheduler reads config. Until it exists, config is not stored.
     del config

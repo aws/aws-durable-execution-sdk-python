@@ -468,11 +468,18 @@ def test_dag_in_child_context_uses_unhashed_logical_chain() -> None:
     assert started.operation_id == handle.task_id
 
 
-def test_dag_in_dag_uses_unhashed_logical_chain() -> None:
+def test_dag_in_child_context_task_uses_task_logical_chain() -> None:
     def inner(context: Any, register: Any, _captured: dict[str, Any]) -> None:
         def outer_register(outer: DagContext) -> None:
-            with pytest.raises(ChildContextError):
-                dag(outer._context, register, name="inner")  # noqa: SLF001
+            logical_id, _ = outer._task_ids("x")  # noqa: SLF001
+
+            def body(child: Any) -> None:
+                with pytest.raises(ChildContextError):
+                    dag(child, register, name="inner")
+
+            outer._context._run_in_child_context_with_explicit_id(  # noqa: SLF001
+                logical_id, body, name="x"
+            )
 
         with pytest.raises(ChildContextError):
             dag(context, outer_register, name="outer")
@@ -480,9 +487,9 @@ def test_dag_in_dag_uses_unhashed_logical_chain() -> None:
     captured, result = _nested_task_ids(inner)
 
     handle = captured["handle"]
-    assert captured["d"]._logical_dag_id == "1-1"  # noqa: SLF001
-    assert handle.logical_id == "1-1-DAG_NODE_T_a"
-    assert handle.task_id == _hashed("1-1-DAG_NODE_T_a")
+    assert captured["d"]._logical_dag_id == "1-DAG_NODE_T_x-1"  # noqa: SLF001
+    assert handle.logical_id == "1-DAG_NODE_T_x-1-DAG_NODE_T_a"
+    assert handle.task_id == _hashed("1-DAG_NODE_T_x-1-DAG_NODE_T_a")
     started = next(op for op in result.operations if op.name == "a")
     assert started.operation_id == handle.task_id
 
