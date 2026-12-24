@@ -215,6 +215,9 @@ class DagContext:
     ) -> TaskHandle[T]:
         """Register one step task.
 
+        ``run_if`` must be deterministic. Its code must stay the same across
+        the invocations of one execution.
+
         Experimental; may change or be removed in a future release.
         """
         deps_tuple: tuple[TaskHandle[Any], ...] = tuple(deps)
