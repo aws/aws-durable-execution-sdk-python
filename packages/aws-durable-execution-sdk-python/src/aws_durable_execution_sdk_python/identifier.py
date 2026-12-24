@@ -25,6 +25,14 @@ class OperationIdNamespace:
     """
 
     prefix: str | None = None
+    # The un-hashed logical id of the owning operation. It differs from
+    # ``prefix`` below the root, where ``prefix`` is a hashed operation id.
+    # ``None`` means the root, which has no prefix.
+    logical_prefix: str | None = None
+
+    def create_logical_id_for_step(self, step: int) -> str:
+        """Return the un-hashed logical id for a counter position."""
+        return f"{self.logical_prefix}-{step}" if self.logical_prefix else str(step)
 
     def create_id_for_step(self, step: int) -> str:
         step_id: str = f"{self.prefix}-{step}" if self.prefix else str(step)
