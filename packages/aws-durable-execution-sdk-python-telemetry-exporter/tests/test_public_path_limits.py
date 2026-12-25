@@ -197,6 +197,22 @@ def test_dynamodb_item_size_not_json_size_bounds_the_record(caplog):
     assert "result" not in summary
 
 
+def test_dynamodb_item_that_fits_keeps_a_result_whose_json_is_over_the_limit(caplog):
+    # 210,000 newlines: 420,002 bytes as a JSON string, where each newline is
+    # escaped to two bytes, over the 400,000-byte default, but 210,000 bytes as a
+    # DynamoDB string, so the item fits and the result must not be dropped.
+    client = StubDynamoDBClient()
+    exporter = DynamoDBExporter(table_name="t", client=client)
+    text = "\n" * 210_000
+    with caplog.at_level(logging.WARNING):
+        _run(exporter, [_op("big", 0, result=json.dumps(text))])
+    assert "failed" not in caplog.text
+    item = client.items[0]
+    assert "truncated" not in item
+    summary = item["operationsByName"]["M"]["big"]["M"]
+    assert summary["result"] == {"S": text}
+
+
 # -- B2: LambdaLogExporter bounds the printed line ------------------------------
 
 
