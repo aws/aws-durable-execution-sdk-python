@@ -134,7 +134,9 @@ attribute holding its JSON text, so it never drops the item. The same field can
 therefore be a number (`N`) in one item and a string (`S`) in another; readers
 that filter or compare on the attribute type should allow for both. An integer
 with more than 38 digits but at most 38 significant digits, such as `10**38`,
-is stored as a number.
+is stored as a number. `max_record_size_bytes` limits the DynamoDB item size
+of the written item, key attributes included, computed with DynamoDB's
+documented sizing rules, not the size of the record's JSON.
 
 ```python
 DynamoDBExporter(table_name="durable-execution-telemetry")

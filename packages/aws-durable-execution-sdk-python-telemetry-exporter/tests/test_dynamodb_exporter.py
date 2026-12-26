@@ -12,6 +12,9 @@ from aws_durable_execution_sdk_python_telemetry_exporter import DynamoDBExporter
 from aws_durable_execution_sdk_python_telemetry_exporter.exporters.dynamodb_exporter import (
     DynamoDBExporter as DynamoDBExporterFromModule,
 )
+from aws_durable_execution_sdk_python_telemetry_exporter.truncation import (
+    truncate_record,
+)
 
 
 def _record(**overrides: Any) -> dict[str, Any]:
@@ -54,6 +57,16 @@ class FakeDynamoDBClient:
 
     def put_item(self, **kwargs: Any) -> None:
         self.puts.append(kwargs)
+
+
+class RenderWithoutKeyFields(DynamoDBExporter):
+    """A subclass whose ``render`` leaves out ``executionArn`` and ``emittedAt``."""
+
+    def render(self, record: dict[str, Any]) -> dict[str, Any]:
+        rendered = super().render(record)
+        del rendered["executionArn"]
+        del rendered["emittedAt"]
+        return rendered
 
 
 def test_public_import_path() -> None:
@@ -116,3 +129,55 @@ def test_export_marshals_floats_as_numbers() -> None:
     assert output["n"] == {"N": "3"}
     assert output["ok"] == {"BOOL": True}
     assert output["none"] == {"NULL": True}
+
+
+def test_measure_returns_the_dynamodb_item_size() -> None:
+    # Sizes follow the DynamoDB guide's "DynamoDB item sizes and formats".
+    rendered = {
+        "executionArn": "arn",  # 12 + 3 = 15
+        "emittedAt": "t1",  # 9 + 2 = 11
+        "s": "é",  # 1 + 2 UTF-8 bytes = 3
+        "n": -1230.0,  # 1 + (3 significant digits: 2 bytes) + 1 = 4
+        "z": 0,  # 1 + (no significant digits) + 1 = 2
+        "ok": True,  # 2 + 1 = 3
+        "none": None,  # 4 + 1 = 5
+        "l": [],  # 1 + 3 = 4
+        # 1 + 3 + one element (1 + "k" 1 + list 3 + one element (1 + 2)) = 12
+        "m": {"k": [1]},
+    }
+    with_sort_key = DynamoDBExporter(table_name="t", client=FakeDynamoDBClient())
+    # The key attributes count too: pk 2 + 3 = 5 and sk 2 + 2 = 4.
+    assert with_sort_key.measure(rendered) == 68
+    without_sort_key = DynamoDBExporter(
+        table_name="t", sort_key=None, client=FakeDynamoDBClient()
+    )
+    assert without_sort_key.measure(rendered) == 64
+
+
+def test_measure_returns_none_for_a_value_without_utf8_encoding() -> None:
+    exporter = DynamoDBExporter(table_name="t", client=FakeDynamoDBClient())
+    rendered = {"executionArn": "arn", "emittedAt": "t1", "s": "a\ud800b"}
+    assert exporter.measure(rendered) is None
+
+
+def test_export_takes_the_keys_from_the_record() -> None:
+    client = FakeDynamoDBClient()
+    record = _record()
+    RenderWithoutKeyFields(table_name="telemetry", client=client).export(record)
+    item = client.puts[0]["Item"]
+    assert item["pk"] == {"S": record["executionArn"]}
+    assert item["sk"] == {"S": record["emittedAt"]}
+    assert "executionArn" not in item
+
+
+def test_measure_and_export_do_not_need_the_key_fields_in_the_render() -> None:
+    client = FakeDynamoDBClient()
+    exporter = RenderWithoutKeyFields(table_name="telemetry", client=client)
+    # The key values are not in the rendered value, so they count as empty:
+    # "s" 1 + 2 = 3, pk 2 + 0 = 2 and sk 2 + 0 = 2.
+    assert exporter.measure({"s": "é"}) == 7
+    record = _record(input="x" * 2_000)
+    shaped = truncate_record(record, 1_000, exporter.render, exporter.measure)
+    assert shaped["droppedInput"] is True
+    exporter.export(shaped)
+    assert client.puts[0]["Item"]["pk"] == {"S": record["executionArn"]}
