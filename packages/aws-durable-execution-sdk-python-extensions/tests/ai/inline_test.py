@@ -10,8 +10,10 @@ import os
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 
@@ -196,6 +198,40 @@ def test_label_runs_all_questions_in_one_step(run_ai: Any) -> None:
     assert [
         (operation.name, operation.sub_type) for operation in result.operations
     ] == [("decider.label", "DeciderLabel")]
+
+
+def test_multi_question_request_encodes_state_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runtime = inline_module._runtime_for(str(MODEL_DIR), None)
+    tokenizer = Mock(wraps=runtime.tokenizer)
+    monkeypatch.setattr(
+        inline_module, "_runtime_for", lambda *_: replace(runtime, tokenizer=tokenizer)
+    )
+    transport = inline_transport(MODEL_DIR)
+    request: Any = {
+        **REQUEST,
+        "questions": {
+            "first": REQUEST["questions"]["answer"],
+            "second": {"type": "noul", "instructions": "The order arrived late."},
+        },
+    }
+    for state in ("Order arrived late.", "The package arrived on time."):
+        request["state"] = state
+        tokenizer.reset_mock()
+        reply = transport(request)
+        assert set(reply["answers"]) == {"first", "second"}
+        state_calls = [
+            call
+            for call in tokenizer.encode.call_args_list
+            if call.kwargs.get("add_special_tokens") is True
+        ]
+        assert len(state_calls) == 1
+        assert state_calls[0].args == (inline_module._render_state(state),)
+
+    tokenizer.reset_mock()
+    assert transport({**request, "questions": {}}) == {"answers": {}}
+    tokenizer.encode.assert_not_called()
 
 
 def test_one_runtime_is_cached_per_model_dir_and_onnx_file(
