@@ -917,8 +917,6 @@ class InvocationOtelPlugin(DurableInstrumentationPlugin):
         logger.debug("Durable operation started: %s", info)
         if not self._tracing_enabled:
             return
-        if info.operation_id in self._preexisting_terminal_step_ids:
-            return
         # Runs on the thread that drives the durable operation. The thread
         # running the handler body already carries this invocation's claim,
         # propagated from the invocation thread, but a branch of a map or
@@ -1005,8 +1003,6 @@ class InvocationOtelPlugin(DurableInstrumentationPlugin):
         logger.debug("Durable user function started: %s", info)
         if not self._tracing_enabled:
             return
-        if info.operation_id in self._preexisting_terminal_step_ids:
-            return
         # Runs on the thread executing user code -- a parallel branch runs on its
         # own thread -- so claim that thread for this invocation as well.
         bind_invocation(self)
@@ -1081,8 +1077,6 @@ class InvocationOtelPlugin(DurableInstrumentationPlugin):
         """
         logger.debug("Durable user function ended: %s", info)
         if not self._tracing_enabled:
-            return
-        if info.operation_id in self._preexisting_terminal_step_ids:
             return
         if info.operation_type not in [OperationType.CONTEXT, OperationType.STEP]:
             raise RuntimeError(
