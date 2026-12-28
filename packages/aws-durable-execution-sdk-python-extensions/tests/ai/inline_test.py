@@ -230,7 +230,8 @@ def test_multi_question_request_encodes_state_once(
         assert state_calls[0].args == (inline_module._render_state(state),)
 
     tokenizer.reset_mock()
-    assert transport({**request, "questions": {}}) == {"answers": {}}
+    request["questions"] = {}
+    assert transport(request) == {"answers": {}}
     tokenizer.encode.assert_not_called()
 
 
