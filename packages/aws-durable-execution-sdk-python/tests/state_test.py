@@ -6528,7 +6528,7 @@ def test_same_time_refreshes_share_a_batch_when_the_operation_limit_closes_it():
     assert [q.operation_update.operation_id for q in batch if q.operation_update] == [
         "a"
     ]
-    recording.on_get: Callable[[], None] | None = None
+    recording.on_get = None
     next_batch = state._collect_checkpoint_batch()
     assert [
         q.operation_update.operation_id for q in next_batch if q.operation_update
