@@ -1430,17 +1430,14 @@ class ExecutionState:
         will have already completed before this is called.
         """
         logger.debug("Signaling background thread to stop checkpointing")
-        # Hold the completion lock so the stopped flag and the wake signal are
-        # published atomically with respect to checkpoint completion.
-        with self._completion_lock:
-            if self._checkpointing_stopped.is_set():
-                return
-            self._checkpointing_stopped.set()
-            if self._checkpointing_failed.is_set():
-                return
-            # Wake a collector blocked on the empty queue instead of letting it
-            # wait out the stop-signal poll interval. The signal queues behind
-            # any operations already queued, so they are still sent first.
+        if self._checkpointing_stopped.is_set():
+            return
+        self._checkpointing_stopped.set()
+        if self._checkpointing_failed.is_set():
+            return
+        # Wake a collector blocked on the empty queue instead of letting it
+        # wait out the stop-signal poll interval. The signal queues behind
+        # any operations already queued, so they are still sent first.
             self._checkpoint_queue.put(_Signal.REFRESH_WAKE)
 
     def _is_shut_down(self) -> bool:
