@@ -6306,6 +6306,52 @@ def test_stop_settles_pending_refresh_and_sends_queued_items():
     assert calls == [[async_op.operation_update]]
 
 
+def test_stop_checkpointing_wakes_collector_blocked_on_empty_queue() -> None:
+    """Stopping wakes a collector blocked on an empty queue promptly."""
+    state = _refresh_state(_refresh_client([]))
+    recording = _record_queue_reads(state)
+    collector_started = threading.Event()
+
+    def _mark_collector_started() -> None:
+        collector_started.set()
+
+    recording.on_get = _mark_collector_started
+    batcher = ThreadPoolExecutor(
+        max_workers=1, thread_name_prefix="checkpoint-batcher"
+    )
+    batcher.submit(state.checkpoint_batches_forever)
+    try:
+        assert collector_started.wait(timeout=5)
+        started_at = time.monotonic()
+        state.stop_checkpointing()
+        batcher.shutdown(wait=True)
+        elapsed = time.monotonic() - started_at
+    finally:
+        state.stop_checkpointing()
+        batcher.shutdown(wait=True)
+
+    assert elapsed < _STOP_SIGNAL_POLL_SECONDS
+    assert recording.expired_timeouts == []
+
+
+def test_stop_checkpointing_wake_queues_behind_queued_operations() -> None:
+    """The wake signal queues behind operations already queued at stop."""
+    state = _refresh_state()
+    async_op = QueuedOperation(_step_update(OperationAction.SUCCEED), None)
+    state._checkpoint_queue.put(async_op)
+
+    state.stop_checkpointing()
+    # A second stop is a no-op and does not enqueue another wake signal.
+    state.stop_checkpointing()
+
+    assert list(state._checkpoint_queue.queue) == [
+        async_op,
+        _Signal.REFRESH_WAKE,
+    ]
+    assert state._collect_checkpoint_batch() == [async_op]
+    assert state._collect_checkpoint_batch() == []
+
+
 def test_stop_sends_async_succeed_left_in_overflow_queue():
     """At stop, an operation that is only in the overflow queue is still sent.
 
