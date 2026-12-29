@@ -6316,19 +6316,20 @@ def test_stop_checkpointing_wakes_collector_blocked_on_empty_queue() -> None:
         collector_started.set()
 
     recording.on_get = _mark_collector_started
-    batcher = ThreadPoolExecutor(max_workers=1, thread_name_prefix="checkpoint-batcher")
-    batcher.submit(state.checkpoint_batches_forever)
-    try:
-        assert collector_started.wait(timeout=5)
-        started_at = time.monotonic()
-        state.stop_checkpointing()
-        batcher.shutdown(wait=True)
-        elapsed = time.monotonic() - started_at
-    finally:
-        state.stop_checkpointing()
-        batcher.shutdown(wait=True)
+    batcher = ThreadPoolExecutor(max_workers=1, thread_name_prefix="checkpoint-batcher")    
+        with patch( 
+                "aws_durable_execution_sdk_python.state._STOP_SIGNAL_POLL_SECONDS", 60.0    
+        ):
+                batcher.submit(state.checkpoint_batches_forever)
+        try:
+            assert collector_started.wait(timeout=5)
+            state.stop_checkpointing()
+            batcher.shutdown(wait=True)
+        finally:
+            state.stop_checkpointing()
+            batcher.shutdown(wait=True)
 
-    assert elapsed < _STOP_SIGNAL_POLL_SECONDS
+    assert recording.timeouts == [60.0]
     assert recording.expired_timeouts == []
 
 
@@ -6348,6 +6349,14 @@ def test_stop_checkpointing_wake_queues_behind_queued_operations() -> None:
     ]
     assert state._collect_checkpoint_batch() == [async_op]
     assert state._collect_checkpoint_batch() == []
+
+
+def test_stop_checkpointing_after_failure_enqueues_no_wake() -> None:
+    """Stopping after checkpointing failed does not enqueue a wake."""
+    state = _refresh_state()
+    _arm_checkpointing_failed(state)
+    state.stop_checkpointing()
+    assert list(state._checkpoint_queue.queue) == []
 
 
 def test_stop_sends_async_succeed_left_in_overflow_queue():
