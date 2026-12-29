@@ -4436,7 +4436,7 @@ class _RecordingQueue(queue.Queue):
         self.timeouts: list[float] = []
         self.expired_timeouts: list[float] = []
 
-    on_get = None  # optional callable run inside each timed get, for boundary tests
+    on_get: Callable[[], None] | None = None  # optional callable run inside each timed get, for boundary tests
 
     def get(self, block=True, timeout=None):  # noqa: FBT002
         if timeout is not None:
@@ -6316,9 +6316,7 @@ def test_stop_checkpointing_wakes_collector_blocked_on_empty_queue() -> None:
         collector_started.set()
 
     recording.on_get = _mark_collector_started
-    batcher = ThreadPoolExecutor(
-        max_workers=1, thread_name_prefix="checkpoint-batcher"
-    )
+    batcher = ThreadPoolExecutor(max_workers=1, thread_name_prefix="checkpoint-batcher")
     batcher.submit(state.checkpoint_batches_forever)
     try:
         assert collector_started.wait(timeout=5)
@@ -6530,7 +6528,7 @@ def test_same_time_refreshes_share_a_batch_when_the_operation_limit_closes_it():
     assert [q.operation_update.operation_id for q in batch if q.operation_update] == [
         "a"
     ]
-    recording.on_get = None
+    recording.on_get: Callable[[], None] | None = None
     next_batch = state._collect_checkpoint_batch()
     assert [
         q.operation_update.operation_id for q in next_batch if q.operation_update
