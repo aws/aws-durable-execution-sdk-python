@@ -388,6 +388,15 @@ Invocation span uses that ambient span as its parent. Ambient spans on a
 different trace are ignored for durable parenting so Invocation remains on the
 execution trace.
 
+### Best-effort STEP replay suppression
+
+Both views suppress STEP spans for steps that were already `SUCCEEDED` or
+`FAILED` when the invocation started. A step that was not terminal at invocation
+start can still export its completion span. This reduces duplicate telemetry on
+replay, but it is best effort, not an exactly-once delivery guarantee: if the
+invocation that completed a step stops before exporting its span, a later
+invocation will not reconstruct that span, and the step may have no span.
+
 ### Synthetic fallback anchor
 
 Each sampled fallback invocation creates and ends `DurableExecutionRoot` at

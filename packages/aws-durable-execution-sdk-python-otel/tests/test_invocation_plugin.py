@@ -21,6 +21,7 @@ from aws_durable_execution_sdk_python.plugin import (
     InvocationStatus,
     InvocationStartInfo,
     OperationEndInfo,
+    OperationInfo,
     OperationStartInfo,
     OperationType,
     UserFunctionEndInfo,
@@ -2541,3 +2542,127 @@ def test_invocation_hooks_bind_parent_and_restore_baggage(
     finally:
         otel_context.detach(token)
         provider.shutdown()
+
+
+@pytest.mark.parametrize(
+    "terminal_status", [OperationStatus.SUCCEEDED, OperationStatus.FAILED]
+)
+def test_preexisting_terminal_step_update_does_not_reexport_span(
+    terminal_status: OperationStatus,
+) -> None:
+    plugin, exporter = _create_plugin()
+    step_id = "step-already-terminal"
+    error = (
+        ErrorObject(message="boom", type="ValueError", data=None, stack_trace=None)
+        if terminal_status is OperationStatus.FAILED
+        else None
+    )
+    plugin.on_invocation_start(
+        InvocationStartInfo(
+            request_id="request-2",
+            execution_arn=EXECUTION_ARN,
+            execution_start_time=START_TIME,
+            is_first_invocation=False,
+            operations={
+                step_id: OperationInfo(
+                    operation_id=step_id,
+                    operation_type=OperationType.STEP,
+                    sub_type="Step",
+                    name="completed-step",
+                    parent_id=None,
+                    start_time=START_TIME,
+                    end_time=END_TIME,
+                    is_replayed=False,
+                    status=terminal_status,
+                    error=error,
+                )
+            },
+        )
+    )
+    plugin.on_operation_end(
+        OperationEndInfo(
+            operation_id=step_id,
+            operation_type=OperationType.STEP,
+            sub_type="Step",
+            name="completed-step",
+            parent_id=None,
+            start_time=START_TIME,
+            end_time=END_TIME,
+            is_replayed=False,
+            status=terminal_status,
+            error=error,
+        )
+    )
+    plugin.on_invocation_end(_invocation_end_info())
+
+    assert [
+        s for s in exporter.get_finished_spans() if s.name == "completed-step"
+    ] == []
+
+
+def test_preexisting_nonterminal_step_and_terminal_wait_still_export_spans() -> None:
+    plugin, exporter = _create_plugin()
+    step_id = "step-pending"
+    wait_id = "wait-completed"
+    plugin.on_invocation_start(
+        InvocationStartInfo(
+            request_id="request-2",
+            execution_arn=EXECUTION_ARN,
+            execution_start_time=START_TIME,
+            is_first_invocation=False,
+            operations={
+                step_id: OperationInfo(
+                    operation_id=step_id,
+                    operation_type=OperationType.STEP,
+                    sub_type="Step",
+                    name="retrying-step",
+                    parent_id=None,
+                    start_time=START_TIME,
+                    is_replayed=False,
+                    status=OperationStatus.PENDING,
+                ),
+                wait_id: OperationInfo(
+                    operation_id=wait_id,
+                    operation_type=OperationType.WAIT,
+                    sub_type=OperationSubType.WAIT,
+                    name="resumed-wait",
+                    parent_id=None,
+                    start_time=START_TIME,
+                    end_time=END_TIME,
+                    is_replayed=False,
+                    status=OperationStatus.SUCCEEDED,
+                ),
+            },
+        )
+    )
+    plugin.on_operation_end(
+        OperationEndInfo(
+            operation_id=wait_id,
+            operation_type=OperationType.WAIT,
+            sub_type=OperationSubType.WAIT,
+            name="resumed-wait",
+            parent_id=None,
+            start_time=START_TIME,
+            end_time=END_TIME,
+            is_replayed=False,
+            status=OperationStatus.SUCCEEDED,
+        )
+    )
+    plugin.on_operation_end(
+        OperationEndInfo(
+            operation_id=step_id,
+            operation_type=OperationType.STEP,
+            sub_type="Step",
+            name="retrying-step",
+            parent_id=None,
+            start_time=START_TIME,
+            end_time=END_TIME,
+            is_replayed=False,
+            status=OperationStatus.SUCCEEDED,
+        )
+    )
+    plugin.on_invocation_end(_invocation_end_info())
+
+    names = [s.name for s in exporter.get_finished_spans()]
+    assert "resumed-wait" in names
+    assert "retrying-step" in names
