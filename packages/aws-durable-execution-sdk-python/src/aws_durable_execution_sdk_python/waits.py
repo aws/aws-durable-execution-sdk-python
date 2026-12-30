@@ -6,7 +6,12 @@ import math
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Generic
 
-from aws_durable_execution_sdk_python.config import Duration, JitterStrategy, T
+from aws_durable_execution_sdk_python.config import (
+    Duration,
+    JitterStrategy,
+    T,
+    _exponential_delay,
+)
 from aws_durable_execution_sdk_python.exceptions import WaitForConditionError
 
 if TYPE_CHECKING:
@@ -81,8 +86,10 @@ def create_wait_strategy(
             raise WaitForConditionError(msg)
 
         # Calculate delay with exponential backoff
-        base_delay: float = min(
-            config.initial_delay_seconds * (config.backoff_rate ** (attempts_made - 1)),
+        base_delay: float = _exponential_delay(
+            config.initial_delay_seconds,
+            config.backoff_rate,
+            attempts_made,
             config.max_delay_seconds,
         )
 

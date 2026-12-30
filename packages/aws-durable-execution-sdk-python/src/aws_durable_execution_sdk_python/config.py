@@ -63,6 +63,24 @@ class Duration:
         return cls(seconds=int(value * 86400))
 
 
+def _exponential_delay(
+    initial_delay: int,
+    backoff_rate: Numeric,
+    attempts_made: int,
+    max_delay: int,
+) -> float:
+    """Calculate capped exponential backoff for retries and polling."""
+    delay: float
+    try:
+        delay = initial_delay * (backoff_rate ** (attempts_made - 1))
+    except OverflowError:
+        if backoff_rate < 0:
+            raise
+        # A positive power beyond the float range is still capped by max_delay.
+        delay = max_delay if initial_delay else 0
+    return min(delay, max_delay)
+
+
 class NestingType(Enum):
     """Control how child contexts are created for batch operations.
 

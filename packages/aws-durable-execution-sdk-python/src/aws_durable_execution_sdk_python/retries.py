@@ -6,7 +6,11 @@ import re
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Generic, TypeVar
 
-from aws_durable_execution_sdk_python.config import Duration, JitterStrategy
+from aws_durable_execution_sdk_python.config import (
+    Duration,
+    JitterStrategy,
+    _exponential_delay,
+)
 from aws_durable_execution_sdk_python.exceptions import SuspendExecution
 
 
@@ -210,8 +214,10 @@ def create_retry_strategy(
             return RetryDecision.no_retry()
 
         # Calculate delay with exponential backoff
-        base_delay: float = min(
-            config.initial_delay_seconds * (config.backoff_rate ** (attempts_made - 1)),
+        base_delay: float = _exponential_delay(
+            config.initial_delay_seconds,
+            config.backoff_rate,
+            attempts_made,
             config.max_delay_seconds,
         )
         pause: bool = (
