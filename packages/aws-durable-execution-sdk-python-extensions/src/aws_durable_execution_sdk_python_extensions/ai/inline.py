@@ -379,14 +379,14 @@ def _decode(
     }
 
 
-def _run_question(runtime: _Runtime, state: Any, question: Mapping[str, Any]) -> Any:
+def _run_question(
+    runtime: _Runtime, state_ids: Sequence[int], question: Mapping[str, Any]
+) -> Any:
     rendered = _render_question(question)
-    state_text = _render_state(state)
     question_encoding = runtime.tokenizer.encode(
         rendered.text, add_special_tokens=False
     )
-    state_encoding = runtime.tokenizer.encode(state_text, add_special_tokens=True)
-    state_count = len(state_encoding.ids)
+    state_count = len(state_ids)
     question_count = len(question_encoding.ids)
     total = state_count + question_count
     if total > runtime.max_length:
@@ -403,7 +403,7 @@ def _run_question(runtime: _Runtime, state: Any, question: Mapping[str, Any]) ->
         question_encoding.offsets, list(rendered.option_spans)
     )
     positions = [state_count + index for index in opt_idx]
-    token_ids = [*state_encoding.ids, *question_encoding.ids]
+    token_ids = [*state_ids, *question_encoding.ids]
     numpy = runtime.numpy
     feeds = {
         "input_ids": numpy.array([token_ids], dtype=numpy.int64),
@@ -429,9 +429,14 @@ def _run_question(runtime: _Runtime, state: Any, question: Mapping[str, Any]) ->
 
 
 def _answer_request(runtime: _Runtime, request: DeciderRequest) -> dict[str, Any]:
+    if not request["questions"]:
+        return {"answers": {}}
+    state_ids = runtime.tokenizer.encode(
+        _render_state(request.get("state")), add_special_tokens=True
+    ).ids
     return {
         "answers": {
-            name: _run_question(runtime, request.get("state"), question)
+            name: _run_question(runtime, state_ids, question)
             for name, question in request["questions"].items()
         }
     }
