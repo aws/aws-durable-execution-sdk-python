@@ -97,6 +97,26 @@ class UnknownRouteError(DurableFunctionsLocalRunnerError):
         super().__init__(message)
 
 
+class _DistributedMapSourceError(DurableFunctionsLocalRunnerError):
+    """A distributed map source error with its message."""
+
+    def __init__(self, message: str) -> None:
+        self.message = message
+        super().__init__(message)
+
+
+class ItemTooLargeError(_DistributedMapSourceError):
+    """A distributed map source item body exceeds the per-item size limit."""
+
+
+class InvalidProcessorResponseError(DurableFunctionsLocalRunnerError):
+    """A distributed map processor response is not a valid batch item report."""
+
+
+class InvalidReaderResponseError(_DistributedMapSourceError):
+    """A distributed map reader response is not a valid page."""
+
+
 # endregion Local Runner
 
 

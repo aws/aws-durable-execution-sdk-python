@@ -153,3 +153,23 @@ def test_validate_unknown_operation_type():
     """Test validation with unknown operation type."""
     with pytest.raises(InvalidParameterValueException, match="Unknown operation type"):
         CheckpointValidator._validate_valid_action_for_type(None, OperationAction.START)
+
+
+def test_validate_distributed_map_valid_actions():
+    """Test START is the only valid action for DISTRIBUTED_MAP operations."""
+    CheckpointValidator._validate_valid_action_for_type(
+        OperationType.DISTRIBUTED_MAP, OperationAction.START
+    )
+    for action in (
+        OperationAction.SUCCEED,
+        OperationAction.FAIL,
+        OperationAction.RETRY,
+        OperationAction.CANCEL,
+    ):
+        with pytest.raises(
+            InvalidParameterValueException,
+            match="Invalid action for the given operation type.",
+        ):
+            CheckpointValidator._validate_valid_action_for_type(
+                OperationType.DISTRIBUTED_MAP, action
+            )

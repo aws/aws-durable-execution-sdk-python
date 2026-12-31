@@ -9,6 +9,7 @@ import threading
 import time
 import uuid
 from concurrent.futures import wait
+from dataclasses import replace
 from datetime import datetime
 from typing import TYPE_CHECKING, assert_never
 
@@ -26,6 +27,8 @@ from aws_durable_execution_sdk_python.lambda_service import (
     OperationType,
     CallbackOptions,
     CallbackTimeoutType,
+    DistributedMapDetails,
+    DistributedMapOptions,
     StepDetails,
 )
 
@@ -54,6 +57,27 @@ from aws_durable_execution_sdk_python_testing.child_dispatcher import (
 from aws_durable_execution_sdk_python_testing.clock import Clock, RealClock
 from aws_durable_execution_sdk_python_testing.checkpoint.transformer import (
     CheckpointRequestDispatcher,
+)
+from aws_durable_execution_sdk_python_testing.dmap.activities import (
+    ChildNameHeld,
+    ChildStarted,
+    ReaderExecutionEnd,
+)
+from aws_durable_execution_sdk_python_testing.dmap.engine import (
+    DistributedMapEngine,
+    DistributedMapRun,
+)
+from aws_durable_execution_sdk_python_testing.dmap.events import ParentEnded, Start
+from aws_durable_execution_sdk_python_testing.dmap.policy import (
+    CompletionTolerance,
+    RetryPolicy,
+    RunLimits,
+)
+from aws_durable_execution_sdk_python_testing.dmap.registry import DistributedMapRuns
+from aws_durable_execution_sdk_python_testing.dmap.state import (
+    ITEM_STOPPED_ERROR,
+    DistributedMapRunOutcome,
+    DistributedMapState,
 )
 from aws_durable_execution_sdk_python_testing.exceptions import (
     IllegalStateException,
@@ -109,6 +133,15 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
     from concurrent.futures import Future
 
+    from aws_durable_execution_sdk_python_testing.dmap.activities import (
+        ChildStart,
+        ChildStartResult,
+        ReaderStart,
+    )
+    from aws_durable_execution_sdk_python_testing.dmap.invoker import (
+        DistributedMapFunctions,
+    )
+
     from aws_durable_execution_sdk_python_testing.checkpoint.processor import (
         CheckpointProcessor,
     )
@@ -123,6 +156,27 @@ if TYPE_CHECKING:
     from aws_durable_execution_sdk_python_testing.stores.base import ExecutionStore
 
 logger = logging.getLogger(__name__)
+
+# How often a reader page call rechecks its stop flag while it waits for
+# the reader execution.
+DISTRIBUTED_MAP_READER_POLL_SECONDS = 1.0
+
+
+def _distributed_map_execution_input(
+    start: ChildStart | ReaderStart, execution_name: str
+) -> StartDurableExecutionInput:
+    """The start input of a durable batch's child or a durable reader's execution."""
+    return StartDurableExecutionInput(
+        account_id=start.account_id,
+        function_name=start.target.name,
+        function_qualifier=start.target.qualifier
+        if start.target.qualifier is not None
+        else "$LATEST",
+        execution_name=execution_name,
+        execution_timeout_seconds=start.config.execution_timeout_seconds,
+        execution_retention_period_days=start.config.retention_period_days,
+        input=start.payload,
+    )
 
 
 class Executor(ExecutionObserver):
@@ -153,8 +207,14 @@ class Executor(ExecutionObserver):
         clock: Clock | None = None,
         child_dispatcher: ChildDispatcher | None = None,
         region: str = "us-west-2",
+        distributed_map_functions: DistributedMapFunctions | None = None,
+        distributed_map_skip_backoffs: bool = False,  # noqa: FBT001, FBT002
     ):
         self._store = store
+        self._distributed_map_functions = distributed_map_functions
+        # True when the runner skips time, so a batch's skipped backoffs count
+        # toward its own retry budget.
+        self._distributed_map_skip_backoffs = distributed_map_skip_backoffs
         # The region this runner stands in for. Executions record it, so a
         # chained-invoke target ARN in another region is rejected as the
         # service rejects one.
@@ -218,6 +278,12 @@ class Executor(ExecutionObserver):
         self._invocation_pool: DaemonThreadPool = DaemonThreadPool(
             thread_name_prefix="durable-invocation"
         )
+        # Each distributed map run has one lane. Every run's processor calls
+        # and child starts share the target pool. Each run reads on its own
+        # reader pool, keyed by (parent ARN, run id) and guarded by
+        # _closing_cond.
+        self._distributed_map_runs: DistributedMapRuns = DistributedMapRuns()
+        self._distributed_map_reader_pools: dict[tuple[str, str], DaemonThreadPool] = {}
         # Set by shutdown(). A blocking call that returns after it
         # must not touch the store or re-invoke anything. Child starts
         # are counted under the condition, so shutdown can wait for the
@@ -245,6 +311,14 @@ class Executor(ExecutionObserver):
             # same condition; a new one sees the flag and does nothing.
             while self._child_starts_in_flight > 0:
                 self._closing_cond.wait(timeout=5)
+        # Queued run tasks see _closing and do nothing. Stopped lanes drop
+        # every later post.
+        self._distributed_map_runs.shutdown()
+        with self._closing_cond:
+            reader_pools = list(self._distributed_map_reader_pools.values())
+            self._distributed_map_reader_pools.clear()
+        for reader_pool in reader_pools:
+            reader_pool.shutdown(wait=False, cancel_futures=True)
         self._dispatch_pool.shutdown(wait=False, cancel_futures=True)
         self._target_pool.shutdown(wait=False, cancel_futures=True)
         self._invocation_pool.shutdown(wait=False, cancel_futures=True)
@@ -727,6 +801,41 @@ class Executor(ExecutionObserver):
                 if real_op is None:
                     continue
 
+                if update.operation_type == OperationType.DISTRIBUTED_MAP:
+                    # The START itself renders nothing. DistributedMapStarted
+                    # appears once the run exists, stamped with the time the
+                    # run was created. The terminal event comes from the
+                    # operation state below.
+                    if (
+                        update.action == OperationAction.START
+                        and real_op.distributed_map_details is not None
+                        and real_op.distributed_map_details.distributed_map_run_arn
+                        is not None
+                    ):
+                        started_event: HistoryEvent = (
+                            HistoryEvent.create_distributed_map_event_started(
+                                EventCreationContext(
+                                    real_op,
+                                    0,
+                                    durable_execution_arn,
+                                    execution.start_input,
+                                    execution.result,
+                                    update,
+                                    include_execution_data,
+                                )
+                            )
+                        )
+                        run_started_at: datetime | None = (
+                            execution.distributed_map_started_at.get(
+                                update.operation_id
+                            )
+                        )
+                        if run_started_at is not None:
+                            started_event = replace(
+                                started_event, event_timestamp=run_started_at
+                            )
+                        all_events.append(started_event)
+                    continue
                 status: OperationStatus
                 start_ts: datetime | None = real_op.start_timestamp or ts
                 end_ts: datetime | None = None
@@ -823,8 +932,13 @@ class Executor(ExecutionObserver):
             # by timer, CALLBACKs by external call) have their terminal
             # transition only in the operation state, not in updates.
             last_update_action: dict[str, OperationAction] = {}
+            # A distributed map terminal event reads its result mode from the
+            # START update, the only update a distributed map accepts.
+            distributed_map_starts: dict[str, OperationUpdate] = {}
             for u in updates:
                 last_update_action[u.operation_id] = u.action
+                if u.operation_type == OperationType.DISTRIBUTED_MAP:
+                    distributed_map_starts[u.operation_id] = u
             for op in execution.operations:
                 if op.operation_id not in update_op_ids:
                     continue
@@ -840,7 +954,7 @@ class Executor(ExecutionObserver):
                         durable_execution_arn,
                         execution.start_input,
                         execution.result,
-                        None,
+                        distributed_map_starts.get(op.operation_id),
                         include_execution_data,
                     )
                     all_events.append(HistoryEvent.create_event_terminated(context))
@@ -871,7 +985,11 @@ class Executor(ExecutionObserver):
                     all_events.append(
                         HistoryEvent.create_chained_invoke_event_started(context)
                     )
-                if op.start_timestamp is not None:
+                # A distributed map's started event needs its START update.
+                if (
+                    op.start_timestamp is not None
+                    and op.operation_type is not OperationType.DISTRIBUTED_MAP
+                ):
                     context = EventCreationContext(
                         op,
                         0,
@@ -2025,6 +2143,9 @@ class Executor(ExecutionObserver):
             event.set()
         if timeout_future := self._execution_timeouts.pop(execution_arn, None):
             timeout_future.cancel()
+        # A terminal parent stops its map runs. The post does not wait.
+        self._distributed_map_runs.post_to_parent(execution_arn, ParentEnded())
+        self._complete_distributed_map_child(execution_arn)
         self._notify_parent_of_terminal_child(execution_arn)
 
     def _notify_parent_of_terminal_child(self, child_arn: str) -> None:
@@ -2292,6 +2413,65 @@ class Executor(ExecutionObserver):
             completion_event=completion_event,
         )
 
+    def on_distributed_map_started(
+        self,
+        execution_arn: str,
+        operation_id: str,
+        options: DistributedMapOptions,
+    ) -> None:
+        """Schedule a distributed map run off the caller's worker lane."""
+
+        async def run() -> None:
+            # After shutdown no run starts, so the operation stays PENDING.
+            if self._closing:
+                return
+            try:
+                started: DistributedMapRun | None = await asyncio.wrap_future(
+                    self._registry.submit(
+                        execution_arn,
+                        CallableTask(
+                            lambda: self._create_distributed_map_run(
+                                execution_arn, operation_id
+                            )
+                        ),
+                    )
+                )
+            except Exception:  # noqa: BLE001  # a start failure fails the operation
+                if self._closing:
+                    return
+                logger.exception(
+                    "[%s] Distributed map run failed to start for %s",
+                    execution_arn,
+                    operation_id,
+                )
+                outcome = DistributedMapRunOutcome.start_failure()
+                await self._finish_distributed_map(
+                    execution_arn, operation_id, outcome.status, outcome.details
+                )
+                return
+            if started is None or self._closing:
+                return
+            try:
+                self._start_distributed_map_engine(started, operation_id, options)
+            except Exception:  # noqa: BLE001  # a start failure fails the operation
+                self._distributed_map_runs.remove(execution_arn, started.run_id)
+                self._close_distributed_map_reader_pool(execution_arn, started.run_id)
+                if self._closing:
+                    return
+                logger.exception(
+                    "[%s] Distributed map engine failed to start for %s",
+                    execution_arn,
+                    operation_id,
+                )
+                outcome = DistributedMapRunOutcome.start_failure()
+                await self._finish_distributed_map(
+                    execution_arn, operation_id, outcome.status, outcome.details
+                )
+
+        self._scheduler.call_later(
+            run, completion_event=self._completion_events.get(execution_arn)
+        )
+
     # endregion ExecutionObserver
 
     # region Chained invoke
@@ -2518,6 +2698,319 @@ class Executor(ExecutionObserver):
         self._store.update(execution)
 
     # endregion Chained invoke
+
+    # region Distributed map
+    def _create_distributed_map_run(
+        self, execution_arn: str, operation_id: str
+    ) -> DistributedMapRun | None:
+        """Create the run and move the operation to STARTED. None when it does not apply."""
+        try:
+            execution = self.get_execution(execution_arn)
+        except ResourceNotFoundException:
+            return None
+        if execution.is_complete:
+            return None
+        _, operation = execution.find_operation(operation_id)
+        if operation.status is not OperationStatus.PENDING:
+            return None
+        # The local execution ARN is ``<uuid>/<invocation id>``, which the SDK does
+        # not accept as a run ARN parent. So the run ARN extends the execution's
+        # ARN in durable execution form.
+        invocation_id = execution.durable_execution_arn.rpartition("/")[2]
+        run = DistributedMapRun.create(
+            execution_arn=execution_arn,
+            parent_arn=(
+                f"{execution.function_arn(self._region)}/durable-execution/"
+                f"{execution.start_input.execution_name}/{invocation_id}"
+            ),
+            account_id=execution.start_input.account_id,
+            started_at=self._clock.now(),
+        )
+        execution.mark_distributed_map_started(
+            operation_id, run.run_arn, now=run.started_at
+        )
+        self._store.update(execution)
+        return run
+
+    def _start_distributed_map_engine(
+        self,
+        run: DistributedMapRun,
+        operation_id: str,
+        options: DistributedMapOptions,
+    ) -> None:
+        """Build the run's state and engine and start its lane."""
+        reader = options.source.reader_config
+        state = DistributedMapState(
+            run=run,
+            operation_id=operation_id,
+            options=options,
+            skip_backoffs=self._distributed_map_skip_backoffs,
+            limits=RunLimits.from_options(options),
+            retry_policy=RetryPolicy.from_processor_config(options.processor),
+            tolerance=CompletionTolerance.create(options.completion_config),
+            reader_state=reader.initial_state if reader is not None else None,
+        )
+        runs = self._distributed_map_runs
+        parent_arn = run.execution_arn
+        run_id = run.run_id
+
+        def finish(outcome: DistributedMapRunOutcome) -> None:
+            # call_later awaits func() only when func is a coroutine function,
+            # so the closure must be async def. A lambda returning the
+            # coroutine would never run it.
+            async def complete() -> None:
+                await self._finish_distributed_map(
+                    parent_arn, operation_id, outcome.status, outcome.details
+                )
+
+            self._scheduler.call_later(
+                complete, completion_event=self._completion_events.get(parent_arn)
+            )
+
+        def remove() -> None:
+            children = runs.remove(parent_arn, run_id)
+            self._close_distributed_map_reader_pool(parent_arn, run_id)
+            # Only a forced close gets here with children linked.
+            for child_arn in children:
+                self._stop_distributed_map_child(child_arn, ITEM_STOPPED_ERROR)
+
+        # A durable reader's page waits for its reader execution, which can
+        # call targets on the target pool. So reader calls run on a pool of
+        # their own, and never hold a target pool worker. One worker is
+        # enough, because a run reads one page at a time.
+        reader_pool = DaemonThreadPool(
+            max_workers=1, thread_name_prefix="durable-distributed-map-reader"
+        )
+        try:
+            engine = DistributedMapEngine(
+                state,
+                functions=self._distributed_map_functions,
+                reader_pool=reader_pool,
+                processor_pool=self._target_pool,
+                post=lambda event: runs.post(parent_arn, run_id, event),
+                call_later=lambda delay, callback: self._scheduler.call_later(
+                    callback, delay=delay
+                ),
+                clock=self._clock,
+                finish=finish,
+                remove=remove,
+                is_closing=lambda: self._closing,
+                start_child=lambda start: self._start_distributed_map_child(
+                    parent_arn, run_id, start
+                ),
+                run_reader=lambda start, stop_flag: self._run_distributed_map_reader(
+                    parent_arn, start, stop_flag
+                ),
+                stop_child=self._stop_distributed_map_child,
+                run_children=lambda: runs.run_children(parent_arn, run_id),
+                remove_children=lambda: runs.remove_run_children(parent_arn, run_id),
+            )
+        except BaseException:  # noqa: BLE001  # close the reader pool before re-raising
+            reader_pool.shutdown(wait=False, cancel_futures=True)
+            raise
+
+        with self._closing_cond:
+            if self._closing:
+                reader_pool.shutdown(wait=False, cancel_futures=True)
+                return
+            self._distributed_map_reader_pools[(parent_arn, run_id)] = reader_pool
+        # The lane is registered before the first event is posted.
+        if not runs.start(parent_arn, run_id, engine):
+            self._close_distributed_map_reader_pool(parent_arn, run_id)
+            return
+        # The parent can end before the run is registered. Its ParentEnded
+        # post then found no run, so the run is stopped here instead. A
+        # parent that ends after this read posts to the registered run.
+        try:
+            ended = self.get_execution(parent_arn).is_complete
+        except ResourceNotFoundException:
+            ended = True
+        runs.post(parent_arn, run_id, ParentEnded() if ended else Start())
+
+    def _close_distributed_map_reader_pool(self, parent_arn: str, run_id: str) -> None:
+        """Shut down one run's reader pool without waiting. No-op when it is gone."""
+        with self._closing_cond:
+            reader_pool = self._distributed_map_reader_pools.pop(
+                (parent_arn, run_id), None
+            )
+        if reader_pool is not None:
+            reader_pool.shutdown(wait=False, cancel_futures=True)
+
+    def _start_distributed_map_child(
+        self, parent_arn: str, run_id: str, start: ChildStart
+    ) -> ChildStartResult:
+        """Create, link and launch one durable batch's child. None when not launched.
+
+        This runs on a processor-pool thread inside the child-start gate
+        that chained invoke uses. So shutdown waits for it, and leaves no
+        persisted child that is neither launched nor terminal. An execution
+        of the processor that already has the child's name is reported
+        instead.
+        """
+        with self._closing_cond:
+            if self._closing:
+                return None
+            self._child_starts_in_flight += 1
+        try:
+            # A name stays held after its execution ends, so any status matches.
+            holders, _ = self._store.query(
+                function_name=start.target.name,
+                execution_name=start.execution_name,
+                limit=1,
+            )
+            if holders:
+                holder_arn: str = holders[0].durable_execution_arn
+                # This attempt's own child counts as started.
+                own = (parent_arn, run_id, start.batch, start.attempt)
+                if self._distributed_map_runs.child_link(holder_arn) == own:
+                    return ChildStarted()
+                return ChildNameHeld(holder_arn)
+            # No parent ARN marks a chained-invoke child, with its output cap.
+            child = self._create_execution(
+                _distributed_map_execution_input(start, start.execution_name),
+                parent_execution_arn=None,
+            )
+            child_arn: str = child.durable_execution_arn
+            self._invoker.inherit_endpoint(child_arn, parent_arn)
+            if not self._distributed_map_runs.register_child(
+                child_arn, parent_arn, run_id, start.batch, start.attempt
+            ):
+                # Only a forced close gets here. Registry shutdown does not wait
+                # for queued work, so the stop is waited for inside the gate.
+                self._registry.submit(
+                    child_arn,
+                    CallableTask(
+                        lambda: self._apply_stop(child_arn, ITEM_STOPPED_ERROR)
+                    ),
+                ).result()
+                return None
+            self._launch_execution(child, start.config.execution_timeout_seconds)
+            return ChildStarted()
+        finally:
+            with self._closing_cond:
+                self._child_starts_in_flight -= 1
+                self._closing_cond.notify_all()
+
+    def _run_distributed_map_reader(
+        self, parent_arn: str, start: ReaderStart, stop_flag: threading.Event
+    ) -> ReaderExecutionEnd | None:
+        """Run one page call's reader execution and wait for its end.
+
+        The start runs inside the child-start gate, so shutdown leaves no
+        persisted reader execution that is neither launched nor terminal.
+        The wait runs outside the gate, so shutdown never waits for it.
+        Returns None when the stop flag is set or the runner is closing
+        before the execution ends. The run never stops the execution.
+        """
+        with self._closing_cond:
+            if self._closing:
+                return None
+            self._child_starts_in_flight += 1
+        try:
+            # A page call has no execution name, so each one gets a generated name.
+            execution = self._create_execution(
+                _distributed_map_execution_input(start, str(uuid.uuid4())),
+                parent_execution_arn=None,
+            )
+            reader_arn: str = execution.durable_execution_arn
+            self._invoker.inherit_endpoint(reader_arn, parent_arn)
+            self._launch_execution(execution, start.config.execution_timeout_seconds)
+        finally:
+            with self._closing_cond:
+                self._child_starts_in_flight -= 1
+                self._closing_cond.notify_all()
+        event = self._completion_events[reader_arn]
+        # The default clear_on_set removes the event even on a timeout, and a
+        # removed event never reports set.
+        while not event.wait(DISTRIBUTED_MAP_READER_POLL_SECONDS, clear_on_set=False):
+            if stop_flag.is_set() or self._closing:
+                return None
+        event.remove()
+        ended = self._store.load(reader_arn)
+        result = ended.result
+        return ReaderExecutionEnd(
+            status=ended.current_status().value,
+            result=result.result if result is not None else None,
+            error=result.error if result is not None else None,
+        )
+
+    def _stop_distributed_map_child(self, child_arn: str, error: ErrorObject) -> None:
+        """Stop a child on its own lane without waiting. A run lane never waits on another."""
+        self._registry.submit(
+            child_arn, CallableTask(lambda: self._apply_stop(child_arn, error))
+        )
+
+    def _complete_distributed_map_child(self, execution_arn: str) -> None:
+        """Report a terminal execution to its run when it is a durable batch's child."""
+        # Only a linked child is read, so other executions' terminal paths do no
+        # distributed map work.
+        if not self._distributed_map_runs.is_child(execution_arn):
+            return
+        execution = self._store.load(execution_arn)
+        result = execution.result
+        self._distributed_map_runs.complete_child(
+            execution_arn,
+            execution.current_status().value,
+            result.result if result is not None else None,
+            result.error if result is not None else None,
+        )
+
+    async def _finish_distributed_map(
+        self,
+        execution_arn: str,
+        operation_id: str,
+        status: OperationStatus,
+        details: DistributedMapDetails,
+    ) -> None:
+        """Complete the operation on the parent's lane and re-invoke the parent."""
+        if self._closing:
+            return
+        try:
+            applied: bool = await asyncio.wrap_future(
+                self._registry.submit(
+                    execution_arn,
+                    CallableTask(
+                        lambda: self._apply_distributed_map_completion(
+                            execution_arn, operation_id, status, details
+                        )
+                    ),
+                )
+            )
+        except Exception:  # noqa: BLE001  # a completion failure is not retried
+            if not self._closing:
+                logger.exception(
+                    "[%s] Distributed map completion failed for %s",
+                    execution_arn,
+                    operation_id,
+                )
+            return
+        if applied:
+            self._invoke_execution(execution_arn)
+
+    def _apply_distributed_map_completion(
+        self,
+        execution_arn: str,
+        operation_id: str,
+        status: OperationStatus,
+        details: DistributedMapDetails,
+    ) -> bool:
+        """Apply a run outcome unless the parent or operation already ended."""
+        try:
+            execution = self.get_execution(execution_arn)
+        except ResourceNotFoundException:
+            return False
+        if execution.is_complete:
+            return False
+        _, operation = execution.find_operation(operation_id)
+        if operation.status not in (OperationStatus.PENDING, OperationStatus.STARTED):
+            return False
+        execution.complete_distributed_map(
+            operation_id, status, details, now=self._clock.now()
+        )
+        self._store.update(execution)
+        return True
+
+    # endregion Distributed map
 
     # region Callback Timeouts
     def _schedule_callback_timeouts(

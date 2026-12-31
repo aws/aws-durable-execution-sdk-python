@@ -7,12 +7,17 @@ from unittest.mock import Mock
 
 import pytest
 from aws_durable_execution_sdk_python.lambda_service import (
+    DistributedMapResultCollectionConfig,
+    DistributedMapResultCollectionMode,
     ErrorObject,
     Operation,
     OperationStatus,
     OperationType,
 )
 
+from aws_durable_execution_sdk_python_testing.checkpoint.validators.checkpoint import (
+    CheckpointValidator,
+)
 from aws_durable_execution_sdk_python_testing.exceptions import (
     AwsApiException,
     IllegalArgumentException,
@@ -20,6 +25,7 @@ from aws_durable_execution_sdk_python_testing.exceptions import (
     InvalidParameterValueException,
     ResourceNotFoundException,
 )
+from aws_durable_execution_sdk_python_testing.execution import Execution
 
 
 if TYPE_CHECKING:
@@ -2793,3 +2799,155 @@ def test_callback_handlers_use_dataclass_serialization():
     )
     assert heartbeat_request.callback_id == "test-id"
     assert heartbeat_request.to_dict() == {"CallbackId": "test-id"}
+
+
+# region Distributed map checkpoint parsing
+
+
+def _dmap_options(**changes: Any) -> dict[str, Any]:
+    options: dict[str, Any] = {
+        "MaxConcurrency": 2,
+        "Source": {"Type": "INLINE", "InlineSourceConfig": {"Items": ['"a"', '"b"']}},
+        "Processor": {"FunctionName": "proc"},
+    }
+    options.update(changes)
+    return options
+
+
+def _dmap_checkpoint(options: Any, executor: Mock | None = None) -> Any:
+    executor = executor or Mock()
+    handler = CheckpointDurableExecutionHandler(executor)
+    typed_route = Router().find_route(
+        "/2025-12-01/durable-executions/test-arn/checkpoint", "POST"
+    )
+    request = HTTPRequest(
+        method="POST",
+        path=typed_route,
+        headers={"Content-Type": "application/json"},
+        query_params={},
+        body={
+            "CheckpointToken": "token-1",
+            "Updates": [
+                {
+                    "Id": "map-1",
+                    "Type": "DISTRIBUTED_MAP",
+                    "Action": "START",
+                    "DistributedMapOptions": options,
+                }
+            ],
+        },
+    )
+    return handler.handle(typed_route, request)
+
+
+def _validating_executor() -> Mock:
+    execution = Execution.new(
+        StartDurableExecutionInput(
+            account_id="123456789012",
+            function_name="parent",
+            function_qualifier="$LATEST",
+            execution_name="run",
+            execution_timeout_seconds=60,
+            execution_retention_period_days=1,
+        )
+    )
+
+    def checkpoint(
+        arn: str, token: str, updates: list, client_token: str | None
+    ) -> CheckpointDurableExecutionResponse:
+        CheckpointValidator.validate_input(updates, execution)
+        return CheckpointDurableExecutionResponse(
+            checkpoint_token="token-2",  # noqa: S106
+            new_execution_state=None,
+        )
+
+    executor = Mock()
+    executor.checkpoint_execution.side_effect = checkpoint
+    return executor
+
+
+def test_checkpoint_handler_passes_distributed_map_options_to_validation():
+    executor = _validating_executor()
+    options = _dmap_options(
+        Source={
+            "Type": "READER_FUNCTION",
+            "ReaderFunctionSourceConfig": {
+                "FunctionName": "reader",
+                "InitialState": '{"page": 1}',
+            },
+        },
+        Processor={
+            "FunctionName": "proc",
+            "FunctionResponseTypes": ["REPORT_BATCH_ITEM_OUTCOMES"],
+            "BatchSize": 5,
+        },
+        CompletionConfig={"ToleratedFailurePercentage": 12.5},
+        ResultCollection={"Mode": "INLINE"},
+        TimeoutSeconds=60,
+    )
+
+    response = _dmap_checkpoint(options, executor)
+
+    assert response.status_code == 200
+    update = executor.checkpoint_execution.call_args[0][2][0]
+    assert update.distributed_map_options.to_dict() == options
+
+
+def test_checkpoint_handler_defaults_an_absent_result_collection_mode():
+    executor = _validating_executor()
+
+    response = _dmap_checkpoint(_dmap_options(ResultCollection={}), executor)
+
+    assert response.status_code == 200
+    update = executor.checkpoint_execution.call_args[0][2][0]
+    assert update.distributed_map_options.result_collection == (
+        DistributedMapResultCollectionConfig(
+            mode=DistributedMapResultCollectionMode.NONE
+        )
+    )
+
+
+def test_checkpoint_handler_rejects_an_unknown_result_collection_mode():
+    executor = Mock()
+
+    response = _dmap_checkpoint(
+        _dmap_options(ResultCollection={"Mode": "BOGUS"}), executor
+    )
+
+    assert response.status_code == 400
+    assert response.body["Type"] == "InvalidParameterValueException"
+    assert response.body["message"] == (
+        "'BOGUS' is not a valid DistributedMapResultCollectionMode"
+    )
+    executor.checkpoint_execution.assert_not_called()
+
+
+def test_checkpoint_handler_parses_an_s3_source_and_rejects_it():
+    s3_source: dict[str, Any] = {
+        "Type": "OBJECT",
+        "Bucket": "bucket",
+        "ObjectConfig": {
+            "Key": "items.csv",
+            "Format": "CSV",
+            "CsvFormatOptions": {
+                "HeaderLocation": "GIVEN",
+                "Headers": ["id", "name"],
+                "Delimiter": "PIPE",
+            },
+        },
+    }
+    executor = _validating_executor()
+    options = _dmap_options(Source={"Type": "S3", "S3SourceConfig": s3_source})
+
+    response = _dmap_checkpoint(options, executor)
+
+    assert response.status_code == 400
+    assert response.body["Type"] == "InvalidParameterValueException"
+    assert response.body["message"] == (
+        "Distributed map S3 sources are not implemented in the local runner."
+    )
+    update = executor.checkpoint_execution.call_args[0][2][0]
+    assert update.distributed_map_options.to_dict()["Source"] == options["Source"]
+
+
+# endregion Distributed map checkpoint parsing

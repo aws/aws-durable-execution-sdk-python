@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from aws_durable_execution_sdk_python.lambda_service import (
         CallbackOptions,
+        DistributedMapOptions,
         ErrorObject,
     )
 
@@ -58,4 +59,15 @@ class ChainedInvokeStarted:
     payload: str | None
 
 
-CheckpointEffect = Completed | Failed | CallbackCreated | ChainedInvokeStarted
+@dataclass(frozen=True)
+class DistributedMapStarted:
+    """A distributed map was accepted and its run must be started."""
+
+    execution_arn: str
+    operation_id: str
+    options: DistributedMapOptions
+
+
+CheckpointEffect = (
+    Completed | Failed | CallbackCreated | ChainedInvokeStarted | DistributedMapStarted
+)

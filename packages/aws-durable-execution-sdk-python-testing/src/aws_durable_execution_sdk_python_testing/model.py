@@ -6,9 +6,10 @@ import datetime
 
 from aws_durable_execution_sdk_python_testing.clock import real_now
 import json
+import dataclasses
 from dataclasses import dataclass, replace
 from enum import Enum
-from typing import Any
+from typing import Any, Self
 
 from aws_durable_execution_sdk_python.execution import DurableExecutionInvocationOutput
 
@@ -18,6 +19,16 @@ from aws_durable_execution_sdk_python.lambda_service import (
     CallbackOptions,
     ChainedInvokeDetails,
     ContextDetails,
+    DistributedMapCompletionConfig,
+    DistributedMapDestinationConfig,
+    DistributedMapDetails,
+    DistributedMapProcessorConfig,
+    DistributedMapResultCollectionConfig,
+    DistributedMapResultCollectionMode,
+    DistributedMapResultItem,
+    DistributedMapS3SourceConfig,
+    DistributedMapSourceConfig,
+    DistributedMapSourceType,
     ErrorObject,
     ExecutionDetails,
     Operation,
@@ -33,6 +44,7 @@ from aws_durable_execution_sdk_python.types import (
     LambdaContext as LambdaContextProtocol,
 )
 from aws_durable_execution_sdk_python_testing.exceptions import (
+    IllegalStateException,
     InvalidParameterValueException,
 )
 
@@ -63,6 +75,11 @@ class EventType(Enum):
     CALLBACK_SUCCEEDED = "CallbackSucceeded"
     CALLBACK_FAILED = "CallbackFailed"
     CALLBACK_TIMED_OUT = "CallbackTimedOut"
+    DISTRIBUTED_MAP_STARTED = "DistributedMapStarted"
+    DISTRIBUTED_MAP_SUCCEEDED = "DistributedMapSucceeded"
+    DISTRIBUTED_MAP_FAILED = "DistributedMapFailed"
+    DISTRIBUTED_MAP_TIMED_OUT = "DistributedMapTimedOut"
+    DISTRIBUTED_MAP_STOPPED = "DistributedMapStopped"
     INVOCATION_COMPLETED = "InvocationCompleted"
 
 
@@ -622,6 +639,27 @@ class EventInput:
 
 
 @dataclass(frozen=True)
+class EventInlineItems:
+    """The inline items of a DistributedMapStarted event, as a list."""
+
+    payload: list[str] | None = None
+    truncated: bool = False
+
+    @classmethod
+    def from_dict(cls, data: dict) -> EventInlineItems:
+        return cls(
+            payload=data.get("Payload"),
+            truncated=data.get("Truncated", False),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        result: dict[str, Any] = {"Truncated": self.truncated}
+        if self.payload is not None:
+            result["Payload"] = self.payload
+        return result
+
+
+@dataclass(frozen=True)
 class EventResult:
     """Event result structure."""
 
@@ -663,6 +701,30 @@ class EventResult:
         )
         truncated: bool = not include
         return cls(payload, truncated)
+
+
+@dataclass(frozen=True)
+class EventResults:
+    """The per-item results of a distributed map terminal event."""
+
+    payload: list[DistributedMapResultItem] | None = None
+    truncated: bool = False
+
+    @classmethod
+    def from_dict(cls, data: dict) -> EventResults:
+        payload_data: list[dict] | None = data.get("Payload")
+        return cls(
+            payload=[DistributedMapResultItem.from_dict(item) for item in payload_data]
+            if payload_data is not None
+            else None,
+            truncated=data.get("Truncated", False),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        result: dict[str, Any] = {"Truncated": self.truncated}
+        if self.payload is not None:
+            result["Payload"] = [dict(item.to_dict()) for item in self.payload]
+        return result
 
 
 @dataclass(frozen=True)
@@ -1154,6 +1216,311 @@ class ChainedInvokeStoppedDetails:
 
 
 @dataclass(frozen=True)
+class DistributedMapStartedInlineSourceConfig:
+    """Inline source in a DistributedMapStarted event, with the items as a list."""
+
+    items: EventInlineItems
+
+    @classmethod
+    def from_dict(cls, data: dict) -> DistributedMapStartedInlineSourceConfig:
+        return cls(items=EventInlineItems.from_dict(data["Items"]))
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"Items": self.items.to_dict()}
+
+
+@dataclass(frozen=True)
+class DistributedMapStartedReaderFunctionSourceConfig:
+    """Reader-function source in a DistributedMapStarted event."""
+
+    function_name: str
+    initial_state: EventInput
+
+    @classmethod
+    def from_dict(cls, data: dict) -> DistributedMapStartedReaderFunctionSourceConfig:
+        return cls(
+            function_name=data["FunctionName"],
+            initial_state=EventInput.from_dict(data["InitialState"]),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "FunctionName": self.function_name,
+            "InitialState": self.initial_state.to_dict(),
+        }
+
+
+@dataclass(frozen=True)
+class DistributedMapStartedSourceConfig:
+    """Source configuration in a DistributedMapStarted event."""
+
+    source_type: DistributedMapSourceType
+    max_items_to_read: int | None = None
+    inline_source_config: DistributedMapStartedInlineSourceConfig | None = None
+    s3_source_config: DistributedMapS3SourceConfig | None = None
+    reader_function_source_config: (
+        DistributedMapStartedReaderFunctionSourceConfig | None
+    ) = None
+
+    @classmethod
+    def from_dict(cls, data: dict) -> DistributedMapStartedSourceConfig:
+        inline_data = data.get("InlineSourceConfig")
+        s3_data = data.get("S3SourceConfig")
+        reader_data = data.get("ReaderFunctionSourceConfig")
+        return cls(
+            source_type=DistributedMapSourceType(data["Type"]),
+            max_items_to_read=data.get("MaxItemsToRead"),
+            inline_source_config=DistributedMapStartedInlineSourceConfig.from_dict(
+                inline_data
+            )
+            if inline_data is not None
+            else None,
+            s3_source_config=DistributedMapS3SourceConfig.from_dict(s3_data)
+            if s3_data is not None
+            else None,
+            reader_function_source_config=(
+                DistributedMapStartedReaderFunctionSourceConfig.from_dict(reader_data)
+                if reader_data is not None
+                else None
+            ),
+        )
+
+    @classmethod
+    def from_source_config(
+        cls,
+        source: DistributedMapSourceConfig,
+        include: bool,  # noqa: FBT001
+    ) -> DistributedMapStartedSourceConfig:
+        """Wrap the source's customer data, omitting it unless ``include``."""
+        inline: DistributedMapStartedInlineSourceConfig | None = None
+        if source.inline_source_config is not None:
+            inline = DistributedMapStartedInlineSourceConfig(
+                items=EventInlineItems(
+                    payload=list(source.inline_source_config.items)
+                    if include
+                    else None,
+                    truncated=not include,
+                )
+            )
+        reader: DistributedMapStartedReaderFunctionSourceConfig | None = None
+        if source.reader_config is not None:
+            reader = DistributedMapStartedReaderFunctionSourceConfig(
+                function_name=source.reader_config.function_name,
+                initial_state=EventInput(
+                    payload=source.reader_config.initial_state if include else None,
+                    truncated=not include,
+                ),
+            )
+        return cls(
+            source_type=source.source_type,
+            max_items_to_read=source.max_items,
+            inline_source_config=inline,
+            s3_source_config=source.s3_config,
+            reader_function_source_config=reader,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        inline = self.inline_source_config
+        s3 = self.s3_source_config
+        reader = self.reader_function_source_config
+        members = {
+            "Type": self.source_type.value,
+            "MaxItemsToRead": self.max_items_to_read,
+            "InlineSourceConfig": inline.to_dict() if inline is not None else None,
+            "S3SourceConfig": s3.to_dict() if s3 is not None else None,
+            "ReaderFunctionSourceConfig": reader.to_dict()
+            if reader is not None
+            else None,
+        }
+        return {key: value for key, value in members.items() if value is not None}
+
+
+@dataclass(frozen=True)
+class DistributedMapStartedDetails:
+    """Distributed map started event details with the run ARN and its configuration."""
+
+    distributed_map_run_arn: str | None
+    max_concurrency: int
+    source: DistributedMapStartedSourceConfig
+    processor: DistributedMapProcessorConfig
+    destination: DistributedMapDestinationConfig | None = None
+    completion_config: DistributedMapCompletionConfig | None = None
+    result_collection: DistributedMapResultCollectionConfig | None = None
+    timeout_seconds: int | None = None
+
+    @classmethod
+    def from_dict(cls, data: dict) -> DistributedMapStartedDetails:
+        destination_data = data.get("Destination")
+        completion_data = data.get("CompletionConfig")
+        result_collection_data = data.get("ResultCollection")
+        return cls(
+            distributed_map_run_arn=data.get("DistributedMapRunArn"),
+            max_concurrency=data["MaxConcurrency"],
+            source=DistributedMapStartedSourceConfig.from_dict(data["Source"]),
+            processor=DistributedMapProcessorConfig.from_dict(data["Processor"]),
+            destination=DistributedMapDestinationConfig.from_dict(destination_data)
+            if destination_data is not None
+            else None,
+            completion_config=DistributedMapCompletionConfig.from_dict(completion_data)
+            if completion_data is not None
+            else None,
+            result_collection=DistributedMapResultCollectionConfig.from_dict(
+                result_collection_data
+            )
+            if result_collection_data is not None
+            else None,
+            timeout_seconds=data.get("TimeoutSeconds"),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        destination = self.destination
+        completion = self.completion_config
+        collection = self.result_collection
+        members = {
+            "DistributedMapRunArn": self.distributed_map_run_arn,
+            "MaxConcurrency": self.max_concurrency,
+            "Source": self.source.to_dict(),
+            "Processor": self.processor.to_dict(),
+            "Destination": destination.to_dict() if destination is not None else None,
+            "CompletionConfig": completion.to_dict()
+            if completion is not None
+            else None,
+            "ResultCollection": collection.to_dict()
+            if collection is not None
+            else None,
+            "TimeoutSeconds": self.timeout_seconds,
+        }
+        return {key: value for key, value in members.items() if value is not None}
+
+    def to_operation_details(self) -> DistributedMapDetails:
+        """The operation details this event carries, which is the run ARN."""
+        return DistributedMapDetails(
+            distributed_map_run_arn=self.distributed_map_run_arn
+        )
+
+
+@dataclass(frozen=True)
+class DistributedMapSucceededDetails:
+    """Distributed map succeeded event details."""
+
+    distributed_map_run_arn: str | None = None
+    source_exhausted: bool | None = None
+    total_count: int | None = None
+    success_count: int | None = None
+    failure_count: int | None = None
+    read_count: int | None = None
+    results: EventResults | None = None
+
+    @classmethod
+    def from_dict(cls, data: dict) -> Self:
+        results = data.get("Results")
+        return cls(
+            distributed_map_run_arn=data.get("DistributedMapRunArn"),
+            source_exhausted=data.get("SourceExhausted"),
+            total_count=data.get("TotalCount"),
+            success_count=data.get("SuccessCount"),
+            failure_count=data.get("FailureCount"),
+            read_count=data.get("ReadCount"),
+            results=EventResults.from_dict(results) if results is not None else None,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        members = {
+            "DistributedMapRunArn": self.distributed_map_run_arn,
+            "SourceExhausted": self.source_exhausted,
+            "TotalCount": self.total_count,
+            "SuccessCount": self.success_count,
+            "FailureCount": self.failure_count,
+            "ReadCount": self.read_count,
+            "Results": self.results.to_dict() if self.results is not None else None,
+        }
+        return {key: value for key, value in members.items() if value is not None}
+
+    def to_operation_details(self) -> DistributedMapDetails:
+        """The operation details this event carries."""
+        return DistributedMapDetails(
+            distributed_map_run_arn=self.distributed_map_run_arn,
+            source_exhausted=self.source_exhausted,
+            total_count=self.total_count,
+            success_count=self.success_count,
+            failure_count=self.failure_count,
+            read_count=self.read_count,
+            results=self.results.payload if self.results is not None else None,
+        )
+
+
+@dataclass(frozen=True)
+class _DistributedMapUnsuccessfulDetails(DistributedMapSucceededDetails):
+    """The succeeded details plus the error. The base of the failed, timed-out and stopped details."""
+
+    error: EventError = dataclasses.field(kw_only=True)
+
+    @classmethod
+    def from_dict(cls, data: dict) -> Self:
+        error = EventError.from_dict(data["Error"])
+        return cls(error=error, **vars(DistributedMapSucceededDetails.from_dict(data)))
+
+    def to_dict(self) -> dict[str, Any]:
+        # Error follows SourceExhausted on the wire.
+        members = super().to_dict()
+        head: dict[str, Any] = {
+            key: members.pop(key)
+            for key in ("DistributedMapRunArn", "SourceExhausted")
+            if key in members
+        }
+        return {**head, "Error": self.error.to_dict(), **members}
+
+    def to_operation_details(self) -> DistributedMapDetails:
+        """The operation details this event carries, including the error."""
+        return replace(super().to_operation_details(), error=self.error.payload)
+
+
+@dataclass(frozen=True)
+class DistributedMapFailedDetails(_DistributedMapUnsuccessfulDetails):
+    """Distributed map failed event details."""
+
+
+@dataclass(frozen=True)
+class DistributedMapTimedOutDetails(_DistributedMapUnsuccessfulDetails):
+    """Distributed map timed out event details."""
+
+
+@dataclass(frozen=True)
+class DistributedMapStoppedDetails(_DistributedMapUnsuccessfulDetails):
+    """Distributed map stopped event details."""
+
+
+# The event type, the Event field and the details class of each distributed map status.
+_DISTRIBUTED_MAP_EVENTS: dict[OperationStatus, tuple[EventType, str, type[Any]]] = {
+    OperationStatus.STARTED: (
+        EventType.DISTRIBUTED_MAP_STARTED,
+        "distributed_map_started_details",
+        DistributedMapStartedDetails,
+    ),
+    OperationStatus.SUCCEEDED: (
+        EventType.DISTRIBUTED_MAP_SUCCEEDED,
+        "distributed_map_succeeded_details",
+        DistributedMapSucceededDetails,
+    ),
+    OperationStatus.FAILED: (
+        EventType.DISTRIBUTED_MAP_FAILED,
+        "distributed_map_failed_details",
+        DistributedMapFailedDetails,
+    ),
+    OperationStatus.TIMED_OUT: (
+        EventType.DISTRIBUTED_MAP_TIMED_OUT,
+        "distributed_map_timed_out_details",
+        DistributedMapTimedOutDetails,
+    ),
+    OperationStatus.STOPPED: (
+        EventType.DISTRIBUTED_MAP_STOPPED,
+        "distributed_map_stopped_details",
+        DistributedMapStoppedDetails,
+    ),
+}
+
+
+@dataclass(frozen=True)
 class CallbackStartedDetails:
     """Callback started event details."""
 
@@ -1404,6 +1771,13 @@ class Event:
     callback_failed_details: CallbackFailedDetails | None = None
     callback_timed_out_details: CallbackTimedOutDetails | None = None
     invocation_completed_details: InvocationCompletedDetails | None = None
+    # Placed after the other fields, so positional construction binds the
+    # other fields unchanged.
+    distributed_map_started_details: DistributedMapStartedDetails | None = None
+    distributed_map_succeeded_details: DistributedMapSucceededDetails | None = None
+    distributed_map_failed_details: DistributedMapFailedDetails | None = None
+    distributed_map_timed_out_details: DistributedMapTimedOutDetails | None = None
+    distributed_map_stopped_details: DistributedMapStoppedDetails | None = None
 
     @classmethod
     def from_dict(cls, data: dict) -> Event:
@@ -1516,6 +1890,12 @@ class Event:
         if details_data := data.get("CallbackTimedOutDetails"):
             callback_timed_out_details = CallbackTimedOutDetails.from_dict(details_data)
 
+        distributed_map_details: dict[str, Any] = {
+            attribute: details_type.from_dict(details_data)
+            for event_type, attribute, details_type in _DISTRIBUTED_MAP_EVENTS.values()
+            if (details_data := data.get(f"{event_type.value}Details"))
+        }
+
         invocation_completed_details = None
         if details_data := data.get("InvocationCompletedDetails"):
             invocation_completed_details = InvocationCompletedDetails.from_dict(
@@ -1553,6 +1933,7 @@ class Event:
             callback_succeeded_details=callback_succeeded_details,
             callback_failed_details=callback_failed_details,
             callback_timed_out_details=callback_timed_out_details,
+            **distributed_map_details,
             invocation_completed_details=invocation_completed_details,
         )
 
@@ -1634,11 +2015,21 @@ class Event:
             result["CallbackTimedOutDetails"] = (
                 self.callback_timed_out_details.to_dict()
             )
+        for event_type, attribute, _ in _DISTRIBUTED_MAP_EVENTS.values():
+            if (details := getattr(self, attribute)) is not None:
+                result[f"{event_type.value}Details"] = details.to_dict()
         if self.invocation_completed_details is not None:
             result["InvocationCompletedDetails"] = (
                 self.invocation_completed_details.to_dict()
             )
         return result
+
+    def get_distributed_map_details(self) -> DistributedMapDetails | None:
+        """The operation details of the distributed map event details present."""
+        for _, attribute, _ in _DISTRIBUTED_MAP_EVENTS.values():
+            if (details := getattr(self, attribute)) is not None:
+                return details.to_operation_details()
+        return None
 
     # region execution
     @classmethod
@@ -2188,6 +2579,110 @@ class Event:
 
     # endregion chained_invoke
 
+    # region distributed_map
+    @classmethod
+    def create_distributed_map_event_started(
+        cls, context: EventCreationContext
+    ) -> Event:
+        """Render DistributedMapStarted from the START update's options."""
+        update: OperationUpdate | None = context.operation_update
+        if update is None or update.distributed_map_options is None:
+            msg: str = "DistributedMapStarted requires the START update's options."
+            raise InvalidParameterValueException(msg)
+        options = update.distributed_map_options
+        details: DistributedMapDetails = cls._distributed_map_details(context)
+        return cls(
+            event_type=EventType.DISTRIBUTED_MAP_STARTED.value,
+            event_timestamp=context.start_timestamp,
+            sub_type=context.sub_type,
+            event_id=context.event_id,
+            operation_id=context.operation.operation_id,
+            name=context.operation.name,
+            parent_id=context.operation.parent_id,
+            distributed_map_started_details=DistributedMapStartedDetails(
+                distributed_map_run_arn=details.distributed_map_run_arn,
+                max_concurrency=options.max_concurrency,
+                source=DistributedMapStartedSourceConfig.from_source_config(
+                    options.source, context.include_execution_data
+                ),
+                processor=options.processor,
+                destination=options.destination,
+                completion_config=options.completion_config,
+                result_collection=options.result_collection,
+                timeout_seconds=options.timeout_seconds,
+            ),
+        )
+
+    @staticmethod
+    def _distributed_map_details(
+        context: EventCreationContext,
+    ) -> DistributedMapDetails:
+        """Return the operation's distributed map details. Raise IllegalStateException when missing."""
+        details: DistributedMapDetails | None = (
+            context.operation.distributed_map_details
+        )
+        if details is None:
+            msg: str = f"Distributed map operation {context.operation.operation_id} has no details."
+            raise IllegalStateException(msg)
+        return details
+
+    @classmethod
+    def create_distributed_map_event(cls, context: EventCreationContext) -> Event:
+        """Create the distributed map event for the operation's status."""
+        status = context.operation.status
+        if status is OperationStatus.STARTED:
+            return cls.create_distributed_map_event_started(context)
+        if status not in _DISTRIBUTED_MAP_EVENTS:
+            msg = (
+                f"Operation status {context.operation.status} is not valid for distributed map operations. Valid statuses are: "
+                f"STARTED, SUCCEEDED, FAILED, TIMED_OUT, STOPPED"
+            )
+            raise InvalidParameterValueException(msg)
+        event_type, attribute, details_type = _DISTRIBUTED_MAP_EVENTS[status]
+        details: DistributedMapDetails = cls._distributed_map_details(context)
+        # Only a created INLINE run has Results. Results require a START
+        # update with INLINE result collection.
+        update: OperationUpdate | None = context.operation_update
+        options = update.distributed_map_options if update is not None else None
+        collection = options.result_collection if options is not None else None
+        results: EventResults | None = None
+        if (
+            details.distributed_map_run_arn is not None
+            and collection is not None
+            and collection.mode is DistributedMapResultCollectionMode.INLINE
+        ):
+            if not context.include_execution_data:
+                results = EventResults(truncated=True)
+            elif details.results is not None:
+                results = EventResults(payload=details.results, truncated=False)
+        members: dict[str, Any] = {
+            "distributed_map_run_arn": details.distributed_map_run_arn,
+            "source_exhausted": details.source_exhausted,
+            "total_count": details.total_count,
+            "success_count": details.success_count,
+            "failure_count": details.failure_count,
+            "read_count": details.read_count,
+            "results": results,
+        }
+        if status is not OperationStatus.SUCCEEDED:
+            include: bool = context.include_execution_data
+            members["error"] = EventError(
+                payload=details.error if include else None, truncated=not include
+            )
+        event_details: dict[str, Any] = {attribute: details_type(**members)}
+        return cls(
+            event_type=event_type.value,
+            event_timestamp=context.end_timestamp,
+            sub_type=context.sub_type,
+            event_id=context.event_id,
+            operation_id=context.operation.operation_id,
+            name=context.operation.name,
+            parent_id=context.operation.parent_id,
+            **event_details,
+        )
+
+    # endregion distributed_map
+
     # region callback
     @classmethod
     def create_callback_event_started(cls, context: EventCreationContext) -> Event:
@@ -2347,6 +2842,8 @@ class Event:
                 return cls.create_chained_invoke_event_started(context)
             case OperationType.CALLBACK:
                 return cls.create_callback_event_started(context)
+            case OperationType.DISTRIBUTED_MAP:
+                return cls.create_distributed_map_event_started(context)
             case _:
                 msg = f"Unknown operation type: {context.operation.operation_type}"
                 raise InvalidParameterValueException(msg)
@@ -2385,6 +2882,11 @@ class Event:
             callback_succeeded_details=event.callback_succeeded_details,
             callback_failed_details=event.callback_failed_details,
             callback_timed_out_details=event.callback_timed_out_details,
+            distributed_map_started_details=event.distributed_map_started_details,
+            distributed_map_succeeded_details=event.distributed_map_succeeded_details,
+            distributed_map_failed_details=event.distributed_map_failed_details,
+            distributed_map_timed_out_details=event.distributed_map_timed_out_details,
+            distributed_map_stopped_details=event.distributed_map_stopped_details,
         )
 
     @classmethod
@@ -2412,6 +2914,8 @@ class Event:
                 return cls.create_chained_invoke_event(context)
             case OperationType.CALLBACK:
                 return cls.create_callback_event(context)
+            case OperationType.DISTRIBUTED_MAP:
+                return cls.create_distributed_map_event(context)
             case _:
                 msg = f"Unknown operation type: {operation.operation_type}"
                 raise InvalidParameterValueException(msg)
@@ -2604,6 +3108,16 @@ HISTORY_EVENT_TYPES: dict[str, HistoryEventTypeConfig] = {
         is_end_event=False,
         has_result=True,
     ),
+    **{
+        event_type.value: HistoryEventTypeConfig(
+            operation_type=OperationType.DISTRIBUTED_MAP,
+            operation_status=status,
+            is_start_event=status is OperationStatus.STARTED,
+            is_end_event=status is not OperationStatus.STARTED,
+            has_result=status is not OperationStatus.STARTED,
+        )
+        for status, (event_type, _, _) in _DISTRIBUTED_MAP_EVENTS.items()
+    },
 }
 
 
@@ -2693,6 +3207,7 @@ def events_to_operations(events: list[Event]) -> list[Operation]:
                 wait_details=previous_operation.wait_details,
                 callback_details=previous_operation.callback_details,
                 chained_invoke_details=previous_operation.chained_invoke_details,
+                distributed_map_details=previous_operation.distributed_map_details,
             )
 
         # Set timestamps based on event configuration
@@ -2853,6 +3368,16 @@ def events_to_operations(events: list[Event]) -> list[Operation]:
                         error=event.chained_invoke_failed_details.error.payload,
                     ),
                 )
+
+        # DISTRIBUTED_MAP details. Started gives the run ARN. A terminal
+        # event gives the outcome, and its Results go into
+        # DistributedMapDetails.results.
+        if operation_type == OperationType.DISTRIBUTED_MAP:
+            dmap_details: DistributedMapDetails | None = (
+                event.get_distributed_map_details()
+            )
+            if dmap_details is not None:
+                operation = replace(operation, distributed_map_details=dmap_details)
 
         # Store in map
         operations_map[event.operation_id] = operation

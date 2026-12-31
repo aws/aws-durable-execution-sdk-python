@@ -3,11 +3,18 @@
 import inspect
 
 import pytest
-from aws_durable_execution_sdk_python.lambda_service import CallbackOptions, ErrorObject
+from aws_durable_execution_sdk_python.lambda_service import (
+    CallbackOptions,
+    DistributedMapOptions,
+    DistributedMapProcessorConfig,
+    DistributedMapSourceConfig,
+    ErrorObject,
+)
 
 from aws_durable_execution_sdk_python_testing.checkpoint.effects import (
     CallbackCreated,
     Completed,
+    DistributedMapStarted,
     Failed,
 )
 from aws_durable_execution_sdk_python_testing.observer import (
@@ -28,6 +35,7 @@ class MockExecutionObserver(ExecutionObserver):
         self.on_stopped_calls = []
         self.on_callback_created_calls = []
         self.on_chained_invoke_started_calls = []
+        self.on_distributed_map_started_calls = []
 
     def on_completed(self, execution_arn: str, result: str | None = None) -> None:
         self.on_completed_calls.append((execution_arn, result))
@@ -63,6 +71,23 @@ class MockExecutionObserver(ExecutionObserver):
         self.on_chained_invoke_started_calls.append(
             (execution_arn, operation_id, function_name, tenant_id, payload)
         )
+
+    def on_distributed_map_started(
+        self,
+        execution_arn: str,
+        operation_id: str,
+        options: DistributedMapOptions,
+    ) -> None:
+        self.on_distributed_map_started_calls.append(
+            (execution_arn, operation_id, options)
+        )
+
+
+DMAP_OPTIONS = DistributedMapOptions(
+    max_concurrency=1,
+    source=DistributedMapSourceConfig.create_inline(['"a"']),
+    processor=DistributedMapProcessorConfig(function_name="proc"),
+)
 
 
 # region ExecutionNotifier collects effects
@@ -115,6 +140,18 @@ def test_notify_callback_created_records_callback_effect():
             operation_id="op-1",
             callback_options=options,
             callback_token=token,
+        )
+    ]
+
+
+def test_notify_distributed_map_started_records_effect():
+    notifier = ExecutionNotifier()
+    notifier.notify_distributed_map_started(
+        execution_arn="test-arn", operation_id="dmap-1", options=DMAP_OPTIONS
+    )
+    assert notifier.effects == [
+        DistributedMapStarted(
+            execution_arn="test-arn", operation_id="dmap-1", options=DMAP_OPTIONS
         )
     ]
 
@@ -172,6 +209,21 @@ def test_apply_effects_dispatches_callback_created():
     assert observer.on_callback_created_calls == [("arn", "op-1", options, token)]
 
 
+def test_apply_effects_dispatches_distributed_map_started():
+    observer = MockExecutionObserver()
+    apply_effects(
+        [
+            DistributedMapStarted(
+                execution_arn="arn", operation_id="dmap-1", options=DMAP_OPTIONS
+            )
+        ],
+        observer,
+    )
+    assert observer.on_distributed_map_started_calls == [
+        ("arn", "dmap-1", DMAP_OPTIONS)
+    ]
+
+
 def test_apply_effects_preserves_order_across_observer():
     observer = MockExecutionObserver()
     error = ErrorObject.from_message("boom")
@@ -226,6 +278,36 @@ def test_execution_observer_declares_expected_methods():
     assert "on_timed_out" in method_names
     assert "on_stopped" in method_names
     assert "on_callback_created" in method_names
+    assert "on_distributed_map_started" in method_names
 
 
 # endregion ExecutionObserver interface
+
+
+def test_an_observer_without_on_distributed_map_started_instantiates():
+    class ObserverWithoutDistributedMap(ExecutionObserver):
+        def on_completed(self, execution_arn, result=None):
+            pass
+
+        def on_failed(self, execution_arn, error):
+            pass
+
+        def on_timed_out(self, execution_arn, error):
+            pass
+
+        def on_stopped(self, execution_arn, error):
+            pass
+
+        def on_callback_created(
+            self, execution_arn, operation_id, callback_options, callback_token
+        ):
+            pass
+
+        def on_chained_invoke_started(
+            self, execution_arn, operation_id, function_name, tenant_id, payload
+        ):
+            pass
+
+    observer = ObserverWithoutDistributedMap()
+
+    assert observer.on_distributed_map_started("arn", "dmap-1", DMAP_OPTIONS) is None
