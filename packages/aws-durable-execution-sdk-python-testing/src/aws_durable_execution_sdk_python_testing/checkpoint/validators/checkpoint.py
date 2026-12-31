@@ -42,6 +42,7 @@ from aws_durable_execution_sdk_python_testing.child_dispatcher import (
     payload_size_bytes,
 )
 from aws_durable_execution_sdk_python_testing.exceptions import (
+    DurableFunctionsTestError,
     InvalidParameterValueException,
 )
 
@@ -150,6 +151,15 @@ class CheckpointValidator:
         valid_actions: frozenset[OperationAction] | None = (
             CheckpointValidator._VALID_ACTIONS_BY_OPERATION_TYPE.get(operation_type)
         )
+        if operation_type is OperationType.DISTRIBUTED_MAP:
+            # The testing library does not model distributed maps yet. An
+            # InvalidParameterValueException here makes the runner invoke the
+            # handler a second time, so the caller sees a repeated invocation
+            # rather than the real cause. This error stops the run instead.
+            msg_unsupported: str = (
+                "Distributed map is not supported by the testing library yet"
+            )
+            raise DurableFunctionsTestError(msg_unsupported)
         if valid_actions is None:
             msg_unknown_op: str = "Unknown operation type."
             raise InvalidParameterValueException(msg_unknown_op)
