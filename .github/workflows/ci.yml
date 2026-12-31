@@ -44,6 +44,7 @@ jobs:
       run: python .github/scripts/lintcommit.py --range "${PR_BASE_SHA}..${PR_HEAD_SHA}"
 
   build:
+    timeout-minutes: 30
     # Fork and Dependabot PRs stay on GitHub-hosted runners so untrusted code
     # never executes inside the testing account; same-repo PRs and pushes go to
     # the CodeBuild-hosted runner (label must match the CodeBuild project name
