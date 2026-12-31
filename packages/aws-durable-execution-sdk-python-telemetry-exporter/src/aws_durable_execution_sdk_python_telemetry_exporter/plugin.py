@@ -183,7 +183,10 @@ def _iso(ts: Any) -> str | None:
 
 def _duration_ms(start: Any, end: Any) -> int | None:
     if isinstance(start, datetime.datetime) and isinstance(end, datetime.datetime):
-        return int((end - start).total_seconds() * 1000)
+        elapsed = end - start
+        # Divide the magnitude to truncate negative durations toward zero.
+        milliseconds = abs(elapsed) // _ONE_MS
+        return -milliseconds if elapsed.days < 0 else milliseconds
     return None
 
 

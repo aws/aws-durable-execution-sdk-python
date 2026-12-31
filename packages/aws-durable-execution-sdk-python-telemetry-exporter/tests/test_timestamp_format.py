@@ -120,10 +120,22 @@ class _CaptureExporter:
         return None
 
 
-def test_every_record_timestamp_is_fixed_width() -> None:
+@pytest.mark.parametrize(
+    ("elapsed_us", "expected_ms"),
+    [(1_001_000, 1001), (1_000_000, 1000), (999, 0), (-999, 0), (-1_999, -1)],
+)
+def test_operation_duration_truncates_elapsed_time(
+    elapsed_us: int, expected_ms: int
+) -> None:
+    start = datetime.datetime(2026, 10, 23, 18, 42, 40, 500, tzinfo=UTC)
+    record = _capture_record(start, start + datetime.timedelta(microseconds=elapsed_us))
+    assert record["operations"][0]["durationMs"] == expected_ms
+
+
+def _capture_record(
+    op_start: datetime.datetime, op_end: datetime.datetime
+) -> dict[str, Any]:
     exec_start = datetime.datetime(2026, 10, 23, 18, 42, 40, microsecond=0, tzinfo=UTC)
-    op_start = datetime.datetime(2026, 10, 24, 0, 12, 40, 784119, tzinfo=PLUS_0530)
-    op_end = datetime.datetime(2026, 10, 23, 18, 42, 46, 999999, tzinfo=UTC)
     op = OperationEndInfo(
         operation_id="op-1",
         operation_type=OperationType.STEP,
@@ -166,7 +178,14 @@ def test_every_record_timestamp_is_fixed_width() -> None:
     )
 
     assert len(exporter.records) == 1
-    record = exporter.records[0]
+    return exporter.records[0]
+
+
+def test_every_record_timestamp_is_fixed_width() -> None:
+    record = _capture_record(
+        datetime.datetime(2026, 10, 24, 0, 12, 40, 784119, tzinfo=PLUS_0530),
+        datetime.datetime(2026, 10, 23, 18, 42, 46, 999999, tzinfo=UTC),
+    )
     values = [record["emittedAt"], record["startTime"], record["endTime"]]
     for entry in record["operations"]:
         values.extend([entry["startTime"], entry["endTime"]])
