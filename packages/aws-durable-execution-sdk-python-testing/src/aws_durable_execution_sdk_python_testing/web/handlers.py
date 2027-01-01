@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import logging
 from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING, Any, cast
@@ -79,47 +78,13 @@ class EndpointHandler(ABC):
             HTTPResponse: The HTTP response to send to the client
         """
 
-    def _parse_json_body(self, request: HTTPRequest) -> dict[str, Any]:
-        """Parse JSON body from HTTP request with validation.
-
-        Args:
-            request: The HTTP request containing the JSON body
-
-        Returns:
-            dict: The parsed JSON data
-
-        Raises:
-            InvalidParameterValueException: If the request body is empty
-        """
-        if not request.body:
+    @staticmethod
+    def _require_body(body: dict[str, Any]) -> dict[str, Any]:
+        """Reject empty objects for operations that require a request body."""
+        if not body:
             msg = "Request body is required"
             raise InvalidParameterValueException(msg)
-        return self._parse_json_body_optional(request)
-
-    def _parse_json_body_optional(self, request: HTTPRequest) -> dict[str, Any]:
-        """Parse JSON body from HTTP request with validation.
-
-        Args:
-            request: The HTTP request containing the JSON body
-
-        Returns:
-            dict: The parsed JSON data
-
-        Raises:
-            InvalidParameterValueException: If the request body is invalid JSON
-        """
-        if not request.body:
-            return {}
-
-        # Handle both dict and bytes body types
-        if isinstance(request.body, dict):
-            return request.body
-
-        try:
-            return json.loads(request.body.decode("utf-8"))
-        except (json.JSONDecodeError, UnicodeDecodeError) as e:
-            msg = f"Invalid JSON in request body: {e}"
-            raise InvalidParameterValueException(msg) from e
+        return body
 
     def _json_response(
         self,
@@ -181,23 +146,6 @@ class EndpointHandler(ABC):
         return HTTPResponse.create_empty(204, additional_headers)
 
     # Removed deprecated _error_response method - use AWS exceptions directly
-
-    def _parse_callback_result_payload(self, request: HTTPRequest) -> bytes:
-        """Parse callback result payload from request body.
-
-        Args:
-            request: The HTTP request containing the binary payload
-
-        Returns:
-            bytes: The result payload
-
-        Raises:
-            InvalidParameterValueException: If payload parsing fails
-        """
-        if not request.body or not isinstance(request.body, bytes):
-            return b""
-
-        return request.body
 
     def _parse_query_param(self, request: HTTPRequest, param_name: str) -> str | None:
         """Parse a single query parameter from the request.
@@ -291,7 +239,7 @@ class StartExecutionHandler(EndpointHandler):
         """
         logger.debug("🌟 HANDLER: Received POST /start-durable-execution request")
         try:
-            body_data: dict[str, Any] = self._parse_json_body(request)
+            body_data: dict[str, Any] = self._require_body(request.body_to_dict())
             logger.debug("🌟 HANDLER: Parsed request body successfully")
 
             start_input: StartDurableExecutionInput = (
@@ -367,7 +315,7 @@ class CheckpointDurableExecutionHandler(EndpointHandler):
             HTTPResponse: The HTTP response to send to the client
         """
         try:
-            body_data: dict[str, Any] = self._parse_json_body(request)
+            body_data: dict[str, Any] = self._require_body(request.body_to_dict())
 
             checkpoint_route = cast(CheckpointDurableExecutionRoute, parsed_route)
             execution_arn: str = checkpoint_route.arn
@@ -409,7 +357,7 @@ class StopDurableExecutionHandler(EndpointHandler):
             HTTPResponse: The HTTP response to send to the client
         """
         try:
-            body_data: dict[str, Any] = self._parse_json_body_optional(request)
+            body_data: dict[str, Any] = request.body_to_dict()
 
             stop_route = cast(StopDurableExecutionRoute, parsed_route)
             execution_arn: str = stop_route.arn
@@ -650,7 +598,7 @@ class SendDurableExecutionCallbackSuccessHandler(EndpointHandler):
             callback_route = cast(CallbackSuccessRoute, parsed_route)
             callback_id: str = callback_route.callback_id
 
-            result_bytes: bytes = self._parse_callback_result_payload(request)
+            result_bytes: bytes = request.body
 
             callback_response: SendDurableExecutionCallbackSuccessResponse = (  # noqa: F841
                 self.executor.send_callback_success(
@@ -694,7 +642,7 @@ class SendDurableExecutionCallbackFailureHandler(EndpointHandler):
             callback_route = cast(CallbackFailureRoute, parsed_route)
             callback_id: str = callback_route.callback_id
 
-            body_data: dict[str, Any] = self._parse_json_body_optional(request)
+            body_data: dict[str, Any] = request.body_to_dict()
             callback_request: SendDurableExecutionCallbackFailureRequest = (
                 SendDurableExecutionCallbackFailureRequest.from_dict(
                     body_data, callback_id
@@ -807,7 +755,7 @@ class UpdateLambdaEndpointHandler(EndpointHandler):
             HTTPResponse: The HTTP response to send to the client
         """
         try:
-            body = self._parse_json_body(request)
+            body = self._require_body(request.body_to_dict())
             endpoint_url = body.get("EndpointUrl")
             region_name = body.get("RegionName")
 
@@ -835,5 +783,7 @@ class UpdateLambdaEndpointHandler(EndpointHandler):
                 {"message": "Lambda endpoint updated successfully"}
             )
 
+        except AwsApiException as e:
+            return self._handle_aws_exception(e)
         except Exception as e:  # noqa: BLE001
             return self._handle_framework_exception(e)

@@ -36,7 +36,7 @@ def test_web_server_router_integration():
 
         # Test handler can handle the route
         request = HTTPRequest(
-            method="GET", path=route, headers={}, query_params={}, body={}
+            method="GET", path=route, headers={}, query_params={}, body=b""
         )
 
         response = handler.handle(route, request)
@@ -69,7 +69,7 @@ def test_web_server_start_execution_route_integration():
             path=route,
             headers={},
             query_params={},
-            body={"test": "data"},  # Invalid input - missing required fields
+            body=b'{"test": "data"}',  # Invalid input - missing required fields
         )
 
         response = handler.handle(route, request)
@@ -94,7 +94,7 @@ def test_web_server_context_manager_with_integration():
         handler = server.endpoint_handlers[type(route)]
 
         request = HTTPRequest(
-            method="GET", path=route, headers={}, query_params={}, body={}
+            method="GET", path=route, headers={}, query_params={}, body=b""
         )
 
         response = handler.handle(route, request)

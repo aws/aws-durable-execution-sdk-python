@@ -33,7 +33,7 @@ def test_http_request_creation() -> None:
         path=path,
         headers={"Content-Type": "application/json"},
         query_params={"param1": ["value1"], "param2": ["value2a", "value2b"]},
-        body={"test": "data"},
+        body=b'{"test": "data"}',
     )
 
     assert request.method == "GET"
@@ -43,13 +43,15 @@ def test_http_request_creation() -> None:
         "param1": ["value1"],
         "param2": ["value2a", "value2b"],
     }
-    assert request.body == {"test": "data"}
+    assert request.body == b'{"test": "data"}'
 
 
 def test_http_request_immutable() -> None:
     """Test that HTTPRequest is immutable."""
     path = Route.from_string("/test/path")
-    request = HTTPRequest(method="GET", path=path, headers={}, query_params={}, body={})
+    request = HTTPRequest(
+        method="GET", path=path, headers={}, query_params={}, body=b""
+    )
 
     # Should not be able to modify fields
     with pytest.raises(AttributeError):
@@ -171,7 +173,9 @@ def test_operation_handler_protocol() -> None:
     handler: OperationHandler = TestHandler()
 
     path = Route.from_string("/test")
-    request = HTTPRequest(method="GET", path=path, headers={}, query_params={}, body={})
+    request = HTTPRequest(
+        method="GET", path=path, headers={}, query_params={}, body=b""
+    )
 
     response = handler.handle(path, request)
     assert response.status_code == 200
@@ -220,11 +224,13 @@ def test_http_response_edge_cases() -> None:
 def test_http_request_with_empty_collections() -> None:
     """Test HTTPRequest with empty collections."""
     path = Route.from_string("/empty")
-    request = HTTPRequest(method="GET", path=path, headers={}, query_params={}, body={})
+    request = HTTPRequest(
+        method="GET", path=path, headers={}, query_params={}, body=b""
+    )
 
     assert request.headers == {}
     assert request.query_params == {}
-    assert request.body == {}
+    assert request.body == b""
 
 
 def test_http_response_with_empty_collections() -> None:
@@ -256,14 +262,13 @@ def test_http_request_from_bytes_standard_json() -> None:
     assert request.path == path
     assert request.headers == {"Content-Type": "application/json"}
     assert request.query_params == {"param": ["value"]}
-    assert request.body == test_data
+    assert request.body == body_bytes
+    assert request.body_to_dict() == test_data
 
 
 def test_http_get_request_from_bytes_ignore_body() -> None:
-    """Test HTTPRequest.from_bytes with standard JSON deserialization."""
-    test_data = {"key": "value", "number": 42}
-    body_bytes = json.dumps(test_data).encode("utf-8")
-
+    """GET keeps the bytes but skips deserialization."""
+    body_bytes = b"not json"
     path = Route.from_string("/test")
     request = HTTPRequest.from_bytes(
         body_bytes=body_bytes,
@@ -277,7 +282,8 @@ def test_http_get_request_from_bytes_ignore_body() -> None:
     assert request.path == path
     assert request.headers == {"Content-Type": "application/json"}
     assert request.query_params == {"param": ["value"]}
-    assert request.body == {}
+    assert request.body == body_bytes
+    assert request.body_to_dict() == {}
 
 
 def test_http_request_from_bytes_minimal_params() -> None:
@@ -291,7 +297,8 @@ def test_http_request_from_bytes_minimal_params() -> None:
     assert request.path.raw_path == ""  # Default empty route
     assert request.headers == {}  # Default
     assert request.query_params == {}  # Default
-    assert request.body == test_data
+    assert request.body == body_bytes
+    assert request.body_to_dict() == test_data
 
 
 def test_http_request_from_bytes_aws_operation_fallback() -> None:
@@ -307,36 +314,39 @@ def test_http_request_from_bytes_aws_operation_fallback() -> None:
     )
 
     assert request.method == "POST"
-    assert request.body == test_data
+    assert request.body == body_bytes
+    assert request.body_to_dict() == test_data
 
 
 def test_http_request_from_bytes_invalid_json() -> None:
-    """Test HTTPRequest.from_bytes with invalid JSON raises InvalidParameterValueException."""
+    """Test body_to_dict with invalid JSON raises InvalidParameterValueException."""
     invalid_json = b'{"invalid": json}'
 
+    request = HTTPRequest.from_bytes(body_bytes=invalid_json)
+    assert request.body == invalid_json
     with pytest.raises(
         InvalidParameterValueException, match="JSON deserialization failed"
     ):
-        HTTPRequest.from_bytes(body_bytes=invalid_json)
+        request.body_to_dict()
 
 
 def test_http_request_from_bytes_invalid_utf8() -> None:
-    """Test HTTPRequest.from_bytes with invalid UTF-8 raises InvalidParameterValueException."""
+    """Test body_to_dict with invalid UTF-8 raises InvalidParameterValueException."""
     invalid_utf8 = b'\xff\xfe{"test": "data"}'  # Invalid UTF-8 BOM
 
+    request = HTTPRequest.from_bytes(body_bytes=invalid_utf8)
+    assert request.body == invalid_utf8
     with pytest.raises(
         InvalidParameterValueException, match="JSON deserialization failed"
     ):
-        HTTPRequest.from_bytes(body_bytes=invalid_utf8)
+        request.body_to_dict()
 
 
-def test_http_request_from_bytes_empty_body() -> None:
-    """Test HTTPRequest.from_bytes with empty body."""
-    empty_body = b"{}"
-
-    request = HTTPRequest.from_bytes(body_bytes=empty_body)
-
-    assert request.body == {}
+@pytest.mark.parametrize("body", [b"", b"{}"])
+def test_http_request_from_bytes_empty_body(body: bytes) -> None:
+    request = HTTPRequest.from_bytes(body_bytes=body)
+    assert request.body == body
+    assert request.body_to_dict() == {}
 
 
 def test_http_request_from_bytes_complex_json() -> None:
@@ -351,7 +361,8 @@ def test_http_request_from_bytes_complex_json() -> None:
 
     request = HTTPRequest.from_bytes(body_bytes=body_bytes)
 
-    assert request.body == complex_data
+    assert request.body == body_bytes
+    assert request.body_to_dict() == complex_data
 
 
 def test_http_request_from_bytes_aws_operation_success() -> None:
@@ -372,9 +383,8 @@ def test_http_request_from_bytes_aws_operation_success() -> None:
     )
 
     assert request.method == "POST"
-    assert request.body is not None
-    # The exact structure may vary depending on AWS deserialization vs JSON fallback
-    # but we should get some valid dict data
+    assert request.body == body_bytes
+    assert isinstance(request.body_to_dict(), dict)
 
 
 def test_http_request_from_bytes_preserves_field_names() -> None:
@@ -389,13 +399,7 @@ def test_http_request_from_bytes_preserves_field_names() -> None:
 
     request = HTTPRequest.from_bytes(body_bytes=body_bytes)
 
-    # Field names should be preserved as-is
-    assert isinstance(request.body, dict)
-    assert "ExecutionName" in request.body
-    assert "FunctionName" in request.body
-    assert request.body["ExecutionName"] == "test-execution"
-    assert request.body["FunctionName"] == "my-function"
-    assert request.body["Input"]["Key"] == "Value"
+    assert request.body_to_dict() == aws_style_data
 
 
 # Tests for HTTPResponse.body_to_bytes method
@@ -554,7 +558,7 @@ def test_http_response_from_dict_integration_with_body_to_bytes() -> None:
 
 
 def test_http_request_from_bytes_aws_deserialization_success() -> None:
-    """Test HTTPRequest.from_bytes with successful AWS deserialization."""
+    """Test body_to_dict with successful AWS deserialization."""
     test_data = {"ExecutionName": "test-execution", "Input": "test-input"}
     body_bytes = json.dumps(test_data).encode("utf-8")
 
@@ -565,17 +569,20 @@ def test_http_request_from_bytes_aws_deserialization_success() -> None:
     with patch(
         "aws_durable_execution_sdk_python_testing.web.models.AwsRestJsonDeserializer.create",
         return_value=mock_deserializer,
-    ):
+    ) as create:
         request = HTTPRequest.from_bytes(
             body_bytes=body_bytes, operation_name="StartDurableExecution"
         )
 
-    assert request.body == test_data
+        create.assert_not_called()
+        assert request.body == body_bytes
+        assert request.body_to_dict() == test_data
+    create.assert_called_once_with("StartDurableExecution")
     mock_deserializer.from_bytes.assert_called_once_with(body_bytes)
 
 
 def test_http_request_from_bytes_aws_deserialization_fallback_error() -> None:
-    """Test HTTPRequest.from_bytes when both AWS and JSON deserialization fail."""
+    """Test body_to_dict when both AWS and JSON deserialization fail."""
 
     invalid_bytes = b"invalid json data"
 
@@ -589,13 +596,14 @@ def test_http_request_from_bytes_aws_deserialization_fallback_error() -> None:
         "aws_durable_execution_sdk_python_testing.web.models.AwsRestJsonDeserializer.create",
         return_value=mock_deserializer,
     ):
+        request = HTTPRequest.from_bytes(
+            body_bytes=invalid_bytes, operation_name="StartDurableExecution"
+        )
         with pytest.raises(
             InvalidParameterValueException,
             match="Both AWS and JSON deserialization failed",
         ):
-            HTTPRequest.from_bytes(
-                body_bytes=invalid_bytes, operation_name="StartDurableExecution"
-            )
+            request.body_to_dict()
 
 
 def test_http_response_body_to_bytes_serialization_error() -> None:
