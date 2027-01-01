@@ -26,24 +26,26 @@ logger = logging.getLogger(__name__)
 
 @dataclass(frozen=True)
 class HTTPRequest:
-    """HTTP request data model with dict or bytes body for handler logic."""
+    """HTTP request with the original body bytes."""
 
     method: str
     path: Route
     headers: dict[str, str]
     query_params: dict[str, list[str]]
-    body: dict[str, Any] | bytes
+    body: bytes
+    _operation_name: str | None = None
 
     @classmethod
-    def from_raw_bytes(
+    def from_bytes(
         cls,
         body_bytes: bytes,
+        operation_name: str | None = None,
         method: str = "POST",
         path: Route | None = None,
         headers: dict[str, str] | None = None,
         query_params: dict[str, list[str]] | None = None,
     ) -> HTTPRequest:
-        """Create HTTPRequest with raw bytes body (no parsing)."""
+        """Keep the original body until a handler needs a dictionary."""
         if headers is None:
             headers = {}
         if query_params is None:
@@ -57,90 +59,36 @@ class HTTPRequest:
             headers=headers,
             query_params=query_params,
             body=body_bytes,
+            _operation_name=operation_name,
         )
 
-    @classmethod
-    def from_bytes(
-        cls,
-        body_bytes: bytes,
-        operation_name: str | None = None,
-        method: str = "POST",
-        path: Route | None = None,
-        headers: dict[str, str] | None = None,
-        query_params: dict[str, list[str]] | None = None,
-    ) -> HTTPRequest:
-        """Create HTTPRequest from raw bytes, deserializing to dict body.
+    def body_to_dict(self) -> dict[str, Any]:
+        """Deserialize a JSON request, trying the AWS operation first if supplied."""
+        if self.method == "GET":
+            return {}
 
-        Args:
-            body_bytes: Raw bytes to deserialize
-            operation_name: Optional AWS operation name for boto deserialization
-            method: HTTP method (default: POST)
-            path: Route object (required for actual usage)
-            headers: HTTP headers (default: empty dict)
-            query_params: Query parameters (default: empty dict)
-
-        Returns:
-            HTTPRequest: Request with deserialized dict body
-
-        Raises:
-            InvalidParameterValueException: If deserialization fails with both AWS and JSON methods
-        """
-        if headers is None:
-            headers = {}
-        if query_params is None:
-            query_params = {}
-
-        # Skip body parsing for GET requests
-        if method == "GET":
-            body_dict = {}
-            logger.debug("GET request, skipping body parsing")
-        # Try AWS deserialization first if operation_name provided
-        elif operation_name:
+        aws_error = None
+        if self._operation_name:
             try:
-                deserializer = AwsRestJsonDeserializer.create(operation_name)
-                body_dict = deserializer.from_bytes(body_bytes)
-                logger.debug(
-                    "Successfully deserialized request using AWS deserializer for %s",
-                    operation_name,
-                )
+                deserializer = AwsRestJsonDeserializer.create(self._operation_name)
+                return deserializer.from_bytes(self.body)
             except InvalidParameterValueException as e:
+                aws_error = e
                 logger.warning(
                     "AWS deserialization failed for %s, falling back to JSON: %s",
-                    operation_name,
+                    self._operation_name,
                     e,
                 )
-                # Fall back to standard JSON
-                try:
-                    body_dict = json.loads(body_bytes.decode("utf-8"))
-                    logger.debug(
-                        "Successfully deserialized request using JSON fallback"
-                    )
-                except (json.JSONDecodeError, UnicodeDecodeError) as json_error:
-                    msg = f"Both AWS and JSON deserialization failed: AWS error: {e}, JSON error: {json_error}"
-                    raise InvalidParameterValueException(msg) from json_error
-        else:
-            # Use standard JSON deserialization
-            try:
-                if body_bytes == b"":
-                    body_dict = {}
-                else:
-                    body_dict = json.loads(body_bytes.decode("utf-8"))
-                logger.debug("Successfully deserialized request using standard JSON")
-            except (json.JSONDecodeError, UnicodeDecodeError) as e:
-                msg = f"JSON deserialization failed: {e}"
-                raise InvalidParameterValueException(msg) from e
+        elif not self.body:
+            return {}
 
-        # Handle case where path is None for testing
-        if path is None:
-            path = Route.from_string("")
-
-        return cls(
-            method=method,
-            path=path,
-            headers=headers,
-            query_params=query_params,
-            body=body_dict,
-        )
+        try:
+            return json.loads(self.body.decode("utf-8"))
+        except (json.JSONDecodeError, UnicodeDecodeError) as e:
+            msg = f"JSON deserialization failed: {e}"
+            if aws_error is not None:
+                msg = f"Both AWS and JSON deserialization failed: AWS error: {aws_error}, JSON error: {e}"
+            raise InvalidParameterValueException(msg) from e
 
 
 @dataclass(frozen=True)

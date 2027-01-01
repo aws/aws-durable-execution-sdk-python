@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import TYPE_CHECKING, Any
 from unittest.mock import Mock
 
@@ -87,10 +88,6 @@ class MockableEndpointHandler(EndpointHandler):
         return self._success_response({"test": "data"})
 
     # Public methods that expose private functionality for testing
-    def parse_json_body(self, request: HTTPRequest) -> dict[str, Any]:
-        """Public wrapper for _parse_json_body."""
-        return self._parse_json_body(request)
-
     def json_response(
         self,
         status_code: int,
@@ -140,62 +137,6 @@ def test_endpoint_handler_initialization():
     executor = Mock()
     handler = MockableEndpointHandler(executor)
     assert handler.executor == executor
-
-
-def test_endpoint_handler_parse_json_body_valid():
-    """Test parse_json_body with valid JSON."""
-    executor = Mock()
-    handler = MockableEndpointHandler(executor)
-
-    request = HTTPRequest(
-        method="POST",
-        path=Route.from_string("/test"),
-        headers={"Content-Type": "application/json"},
-        query_params={},
-        body={"key": "value"},
-    )
-
-    result = handler.parse_json_body(request)
-    assert result == {"key": "value"}
-
-
-def test_endpoint_handler_parse_json_body_empty():
-    """Test parse_json_body with empty body."""
-    executor = Mock()
-    handler = MockableEndpointHandler(executor)
-
-    request = HTTPRequest(
-        method="POST",
-        path=Route.from_string("/test"),
-        headers={"Content-Type": "application/json"},
-        query_params={},
-        body={},
-    )
-
-    with pytest.raises(
-        InvalidParameterValueException, match="Request body is required"
-    ):
-        handler.parse_json_body(request)
-
-
-def test_endpoint_handler_parse_json_body_invalid():
-    """Test parse_json_body with invalid JSON - now this test is not applicable since body is already a dict."""
-    executor = Mock()
-    handler = MockableEndpointHandler(executor)
-
-    # Since body is now a dict, this test case doesn't apply anymore
-    # The validation happens during HTTPRequest.from_bytes() deserialization
-    request = HTTPRequest(
-        method="POST",
-        path=Route.from_string("/test"),
-        headers={"Content-Type": "application/json"},
-        query_params={},
-        body={"valid": "json"},  # Body is always valid dict now
-    )
-
-    # This should work fine now since body is already parsed
-    result = handler.parse_json_body(request)
-    assert result == {"valid": "json"}
 
 
 def test_endpoint_handler_json_response():
@@ -276,7 +217,7 @@ def test_endpoint_handler_parse_query_param():
         path=Route.from_string("/test"),
         headers={},
         query_params={"param1": ["value1"], "param2": ["value2a", "value2b"]},
-        body={},
+        body=b"",
     )
 
     assert handler.parse_query_param(request, "param1") == "value1"
@@ -294,7 +235,7 @@ def test_endpoint_handler_parse_query_param_list():
         path=Route.from_string("/test"),
         headers={},
         query_params={"param1": ["value1"], "param2": ["value2a", "value2b"]},
-        body={},
+        body=b"",
     )
 
     assert handler.parse_query_param_list(request, "param1") == ["value1"]
@@ -353,7 +294,7 @@ def test_start_execution_handler_success():
         path=StartExecutionRoute.from_string("/start-durable-execution"),
         headers={"Content-Type": "application/json"},
         query_params={},
-        body=request_data,
+        body=json.dumps(request_data).encode(),
     )
 
     route = StartExecutionRoute.from_string("/start-durable-execution")
@@ -373,7 +314,8 @@ def test_start_execution_handler_success():
     assert call_args.execution_name == "test-execution"
 
 
-def test_start_execution_handler_empty_body():
+@pytest.mark.parametrize("body", [b"", b"{}"])
+def test_start_execution_handler_empty_body(body: bytes) -> None:
     """Test StartExecutionHandler with empty request body."""
     executor = Mock()
     handler = StartExecutionHandler(executor)
@@ -383,7 +325,7 @@ def test_start_execution_handler_empty_body():
         path=StartExecutionRoute.from_string("/start-durable-execution"),
         headers={"Content-Type": "application/json"},
         query_params={},
-        body={},
+        body=body,
     )
 
     route = StartExecutionRoute.from_string("/start-durable-execution")
@@ -412,7 +354,7 @@ def test_start_execution_handler_missing_required_fields():
         path=StartExecutionRoute.from_string("/start-durable-execution"),
         headers={"Content-Type": "application/json"},
         query_params={},
-        body=request_data,
+        body=json.dumps(request_data).encode(),
     )
 
     route = StartExecutionRoute.from_string("/start-durable-execution")
@@ -449,7 +391,7 @@ def test_start_execution_handler_invalid_parameter_error():
         path=StartExecutionRoute.from_string("/start-durable-execution"),
         headers={"Content-Type": "application/json"},
         query_params={},
-        body=request_data,
+        body=json.dumps(request_data).encode(),
     )
 
     route = StartExecutionRoute.from_string("/start-durable-execution")
@@ -486,7 +428,7 @@ def test_start_execution_handler_execution_already_exists():
         path=StartExecutionRoute.from_string("/start-durable-execution"),
         headers={"Content-Type": "application/json"},
         query_params={},
-        body=request_data,
+        body=json.dumps(request_data).encode(),
     )
 
     route = StartExecutionRoute.from_string("/start-durable-execution")
@@ -526,7 +468,7 @@ def test_start_execution_handler_unexpected_error():
         path=StartExecutionRoute.from_string("/start-durable-execution"),
         headers={"Content-Type": "application/json"},
         query_params={},
-        body=request_data,
+        body=json.dumps(request_data).encode(),
     )
 
     route = StartExecutionRoute.from_string("/start-durable-execution")
@@ -567,7 +509,7 @@ def test_start_execution_handler_with_optional_fields():
         path=StartExecutionRoute.from_string("/start-durable-execution"),
         headers={"Content-Type": "application/json"},
         query_params={},
-        body=request_data,
+        body=json.dumps(request_data).encode(),
     )
 
     route = StartExecutionRoute.from_string("/start-durable-execution")
@@ -617,7 +559,7 @@ def test_get_durable_execution_handler_success():
         path=typed_route,
         headers={},
         query_params={},
-        body={},
+        body=b"",
     )
 
     response = handler.handle(typed_route, request)
@@ -661,7 +603,7 @@ def test_get_durable_execution_handler_resource_not_found():
         path=typed_route,
         headers={},
         query_params={},
-        body={},
+        body=b"",
     )
 
     response = handler.handle(typed_route, request)
@@ -695,7 +637,7 @@ def test_get_durable_execution_handler_invalid_parameter():
         path=typed_route,
         headers={},
         query_params={},
-        body={},
+        body=b"",
     )
 
     response = handler.handle(typed_route, request)
@@ -727,7 +669,7 @@ def test_get_durable_execution_handler_unexpected_error():
         path=typed_route,
         headers={},
         query_params={},
-        body={},
+        body=b"",
     )
 
     response = handler.handle(typed_route, request)
@@ -774,7 +716,7 @@ def test_checkpoint_durable_execution_handler_success():
         path=typed_route,
         headers={"Content-Type": "application/json"},
         query_params={},
-        body=request_body,
+        body=json.dumps(request_body).encode(),
     )
 
     response = handler.handle(typed_route, request)
@@ -815,7 +757,7 @@ def test_checkpoint_durable_execution_handler_invalid_request():
         path=typed_route,
         headers={},
         query_params={},
-        body={},
+        body=b"",
     )
 
     response = handler.handle(typed_route, request)
@@ -852,7 +794,7 @@ def test_checkpoint_durable_execution_handler_invalid_checkpoint_exception():
         path=typed_route,
         headers={"Content-Type": "application/json"},
         query_params={},
-        body=request_body,
+        body=json.dumps(request_body).encode(),
     )
 
     response = handler.handle(typed_route, request)
@@ -893,7 +835,7 @@ def test_stop_durable_execution_handler_success():
         path=typed_route,
         headers={"Content-Type": "application/json"},
         query_params={},
-        body=request_body,
+        body=json.dumps(request_body).encode(),
     )
 
     response = handler.handle(typed_route, request)
@@ -935,7 +877,7 @@ def test_stop_durable_execution_handler_execution_already_stopped():
         path=typed_route,
         headers={"Content-Type": "application/json"},
         query_params={},
-        body=request_body,
+        body=json.dumps(request_body).encode(),
     )
 
     response = handler.handle(typed_route, request)
@@ -971,7 +913,7 @@ def test_stop_durable_execution_handler_resource_not_found():
         path=typed_route,
         headers={"Content-Type": "application/json"},
         query_params={},
-        body=request_body,
+        body=json.dumps(request_body).encode(),
     )
 
     response = handler.handle(typed_route, request)
@@ -1014,7 +956,7 @@ def test_get_durable_execution_state_handler_success():
         path=typed_route,
         headers={},
         query_params={},
-        body={},
+        body=b"",
     )
 
     response = handler.handle(typed_route, request)
@@ -1056,7 +998,7 @@ def test_get_durable_execution_state_handler_forwards_pagination_params():
             "Marker": ["marker-xyz"],
             "MaxItems": ["50"],
         },
-        body={},
+        body=b"",
     )
 
     response = handler.handle(typed_route, request)
@@ -1090,7 +1032,7 @@ def test_get_durable_execution_state_handler_empty_marker_treated_as_none():
         path=typed_route,
         headers={},
         query_params={"CheckpointToken": ["token-abc"], "Marker": [""]},
-        body={},
+        body=b"",
     )
 
     response = handler.handle(typed_route, request)
@@ -1126,7 +1068,7 @@ def test_get_durable_execution_state_handler_resource_not_found():
         path=typed_route,
         headers={},
         query_params={},
-        body={},
+        body=b"",
     )
 
     response = handler.handle(typed_route, request)
@@ -1159,7 +1101,7 @@ def test_get_durable_execution_state_handler_invalid_parameter():
         path=typed_route,
         headers={},
         query_params={},
-        body={},
+        body=b"",
     )
 
     response = handler.handle(typed_route, request)
@@ -1202,7 +1144,7 @@ def test_get_durable_execution_history_handler_success():
         path=typed_route,
         headers={},
         query_params={"MaxItems": ["10"], "Marker": ["token-123"]},
-        body={},
+        body=b"",
     )
 
     response = handler.handle(typed_route, request)
@@ -1246,7 +1188,7 @@ def test_get_durable_execution_history_handler_resource_not_found():
         path=typed_route,
         headers={},
         query_params={},
-        body={},
+        body=b"",
     )
 
     response = handler.handle(typed_route, request)
@@ -1278,7 +1220,7 @@ def test_get_durable_execution_history_handler_with_query_params():
         path=typed_route,
         headers={},
         query_params={"MaxItems": ["25"]},
-        body={},
+        body=b"",
     )
 
     response = handler.handle(typed_route, request)
@@ -1318,7 +1260,7 @@ def test_get_durable_execution_history_handler_with_include_execution_data():
         path=typed_route,
         headers={},
         query_params={"IncludeExecutionData": ["true"], "MaxItems": ["1000"]},
-        body={},
+        body=b"",
     )
 
     response = handler.handle(typed_route, request)
@@ -1358,7 +1300,7 @@ def test_get_durable_execution_history_handler_with_include_execution_data_false
         path=typed_route,
         headers={},
         query_params={"IncludeExecutionData": ["false"]},
-        body={},
+        body=b"",
     )
 
     response = handler.handle(typed_route, request)
@@ -1408,7 +1350,7 @@ def test_get_durable_execution_history_handler_with_reverse_order(
         path=typed_route,
         headers={},
         query_params=query_params,
-        body={},
+        body=b"",
     )
 
     response = handler.handle(typed_route, request)
@@ -1464,7 +1406,7 @@ def test_list_durable_executions_handler_success():
         path=typed_route,
         headers={},
         query_params={},
-        body={},
+        body=b"",
     )
 
     response = handler.handle(typed_route, request)
@@ -1549,7 +1491,7 @@ def test_list_durable_executions_handler_with_filters():
             "MaxItems": ["10"],
             "ReverseOrder": ["true"],
         },
-        body={},
+        body=b"",
     )
 
     response = handler.handle(typed_route, request)
@@ -1622,7 +1564,7 @@ def test_list_durable_executions_handler_pagination():
             "MaxItems": ["3"],
             "Marker": ["current-page-marker"],
         },
-        body={},
+        body=b"",
     )
 
     response = handler.handle(typed_route, request)
@@ -1668,7 +1610,7 @@ def test_list_durable_executions_handler_empty_results():
         path=typed_route,
         headers={},
         query_params={},
-        body={},
+        body=b"",
     )
 
     response = handler.handle(typed_route, request)
@@ -1717,7 +1659,7 @@ def test_list_durable_executions_handler_dataclass_serialization():
             "FunctionName": ["test-function"],
             "MaxItems": ["5"],
         },
-        body={},
+        body=b"",
     )
 
     response = handler.handle(typed_route, request)
@@ -1769,7 +1711,7 @@ def test_list_durable_executions_handler_invalid_parameter_error():
         query_params={
             "MaxItems": ["-1"],  # Invalid value
         },
-        body={},
+        body=b"",
     )
 
     response = handler.handle(typed_route, request)
@@ -1798,7 +1740,7 @@ def test_list_durable_executions_handler_unexpected_error():
         path=typed_route,
         headers={},
         query_params={},
-        body={},
+        body=b"",
     )
 
     response = handler.handle(typed_route, request)
@@ -1829,7 +1771,7 @@ def test_list_durable_executions_handler_common_exception_handling():
         path=typed_route,
         headers={},
         query_params={},
-        body={},
+        body=b"",
     )
 
     response = handler.handle(typed_route, request)
@@ -1883,7 +1825,7 @@ def test_list_durable_executions_by_function_handler_success():
         path=typed_route,
         headers={},
         query_params={},
-        body={},
+        body=b"",
     )
 
     response = handler.handle(typed_route, request)
@@ -1970,7 +1912,7 @@ def test_list_durable_executions_by_function_handler_with_filters():
             "maxItems": ["5"],
             "reverseOrder": ["true"],
         },
-        body={},
+        body=b"",
     )
 
     response = handler.handle(typed_route, request)
@@ -2045,7 +1987,7 @@ def test_list_durable_executions_by_function_handler_dataclass_serialization():
             "functionVersion": ["$LATEST"],
             "maxItems": ["10"],
         },
-        body={},
+        body=b"",
     )
 
     response = handler.handle(typed_route, request)
@@ -2097,7 +2039,7 @@ def test_list_durable_executions_by_function_handler_resource_not_found():
         path=typed_route,
         headers={},
         query_params={},
-        body={},
+        body=b"",
     )
 
     response = handler.handle(typed_route, request)
@@ -2130,7 +2072,7 @@ def test_list_durable_executions_by_function_handler_common_exception_handling()
         path=typed_route,
         headers={},
         query_params={},
-        body={},
+        body=b"",
     )
 
     response = handler.handle(typed_route, request)
@@ -2159,15 +2101,7 @@ def test_send_durable_execution_callback_success_handler():
     assert route.callback_id == "test-callback-id"
 
     # Result is sent as raw binary body
-    request_body = b"success-result"
-
-    request = HTTPRequest(
-        method="POST",
-        path=route,
-        headers={},
-        query_params={},
-        body=request_body,
-    )
+    request = HTTPRequest.from_bytes(b"\xff\x00", path=route)
 
     response = handler.handle(route, request)
 
@@ -2177,7 +2111,7 @@ def test_send_durable_execution_callback_success_handler():
 
     # Verify executor was called with correct parameters
     executor.send_callback_success.assert_called_once_with(
-        callback_id="test-callback-id", result=b"success-result"
+        callback_id="test-callback-id", result=b"\xff\x00"
     )
 
 
@@ -2242,7 +2176,7 @@ def test_send_durable_execution_callback_failure_handler():
         path=route,
         headers={"Content-Type": "application/json"},
         query_params={},
-        body=error_data,  # Pass error data directly as body
+        body=json.dumps(error_data).encode(),
     )
     response = handler.handle(route, request)
 
@@ -2256,6 +2190,19 @@ def test_send_durable_execution_callback_failure_handler():
     assert call_args[1]["callback_id"] == "test-callback-id"
     assert isinstance(call_args[1]["error"], ErrorObject)
     assert call_args[1]["error"].message == "Test error"
+
+
+def test_update_lambda_endpoint_handler_invalid_json() -> None:
+    from aws_durable_execution_sdk_python_testing.web.handlers import (
+        UpdateLambdaEndpointHandler,
+    )
+
+    route = Router().find_route("/lambda-endpoint", "PUT")
+    request = HTTPRequest.from_bytes(b"{", method="PUT", path=route)
+    response = UpdateLambdaEndpointHandler(Mock()).handle(route, request)
+
+    assert response.status_code == 400
+    assert response.body["Type"] == "InvalidParameterValueException"
 
 
 def test_update_lambda_endpoint_handler_success():
@@ -2282,7 +2229,7 @@ def test_update_lambda_endpoint_handler_success():
         path=update_route,
         headers={"Content-Type": "application/json"},
         query_params={},
-        body={"EndpointUrl": "http://localhost:8080", "RegionName": "us-west-2"},
+        body=b'{"EndpointUrl": "http://localhost:8080", "RegionName": "us-west-2"}',
     )
 
     response = handler.handle(update_route, request)
@@ -2320,7 +2267,7 @@ def test_update_lambda_endpoint_handler_rejects_another_region():
         path=update_route,
         headers={"Content-Type": "application/json"},
         query_params={},
-        body={"EndpointUrl": "http://localhost:8080", "RegionName": "eu-west-1"},
+        body=b'{"EndpointUrl": "http://localhost:8080", "RegionName": "eu-west-1"}',
     )
 
     response = handler.handle(update_route, request)
@@ -2353,7 +2300,7 @@ def test_update_lambda_endpoint_handler_missing_endpoint_url():
         path=update_route,
         headers={"Content-Type": "application/json"},
         query_params={},
-        body={"RegionName": "us-west-2"},
+        body=b'{"RegionName": "us-west-2"}',
     )
 
     response = handler.handle(update_route, request)
@@ -2387,7 +2334,7 @@ def test_update_lambda_endpoint_handler_default_region():
         path=update_route,
         headers={"Content-Type": "application/json"},
         query_params={},
-        body={"EndpointUrl": "http://localhost:8080"},
+        body=b'{"EndpointUrl": "http://localhost:8080"}',
     )
 
     response = handler.handle(update_route, request)
@@ -2413,7 +2360,7 @@ def test_send_durable_execution_callback_failure_handler_empty_body():
         path=callback_route,
         headers={},
         query_params={},
-        body={},
+        body=b"",
     )
 
     response = handler.handle(callback_route, request)
@@ -2444,7 +2391,7 @@ def test_send_durable_execution_callback_heartbeat_handler():
         path=route,
         headers={"Content-Type": "application/json"},
         query_params={},
-        body={"CallbackId": "test-callback-id"},
+        body=b'{"CallbackId": "test-callback-id"}',
     )
     response = handler.handle(route, request)
 
@@ -2473,7 +2420,7 @@ def test_send_durable_execution_callback_heartbeat_handler_empty_body():
         path=callback_route,
         headers={},
         query_params={},
-        body={},
+        body=b"",
     )
 
     response = handler.handle(callback_route, request)
@@ -2491,7 +2438,7 @@ def test_health_handler():
         path=Route.from_string("/health"),
         headers={},
         query_params={},
-        body={},
+        body=b"",
     )
 
     response = handler.handle(Route.from_string("/health"), request)
@@ -2509,7 +2456,7 @@ def test_metrics_handler():
         path=Route.from_string("/metrics"),
         headers={},
         query_params={},
-        body={},
+        body=b"",
     )
 
     response = handler.handle(Route.from_string("/metrics"), request)
@@ -2663,7 +2610,7 @@ def test_send_durable_execution_callback_success_handler_invalid_callback_id():
         path=route,
         headers={"Content-Type": "application/json"},
         query_params={},
-        body={"CallbackId": "test-callback-id"},
+        body=b'{"CallbackId": "test-callback-id"}',
     )
 
     response = handler.handle(route, request)
@@ -2694,7 +2641,7 @@ def test_send_durable_execution_callback_success_handler_callback_state_conflict
         path=route,
         headers={"Content-Type": "application/json"},
         query_params={},
-        body={"CallbackId": "test-callback-id"},
+        body=b'{"CallbackId": "test-callback-id"}',
     )
 
     response = handler.handle(route, request)
@@ -2725,7 +2672,7 @@ def test_send_durable_execution_callback_failure_handler_callback_state_conflict
         path=route,
         headers={"Content-Type": "application/json"},
         query_params={},
-        body={"CallbackId": "test-callback-id"},
+        body=b'{"CallbackId": "test-callback-id"}',
     )
 
     response = handler.handle(route, request)
@@ -2756,7 +2703,7 @@ def test_send_durable_execution_callback_heartbeat_handler_callback_state_confli
         path=route,
         headers={"Content-Type": "application/json"},
         query_params={},
-        body={"CallbackId": "test-callback-id"},
+        body=b'{"CallbackId": "test-callback-id"}',
     )
 
     response = handler.handle(route, request)

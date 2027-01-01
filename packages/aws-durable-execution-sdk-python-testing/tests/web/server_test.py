@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import io
 import logging
 import threading
 import time
+from http.client import HTTPMessage
 from unittest.mock import Mock, patch
 
 import pytest
@@ -206,9 +208,24 @@ def test_http_response_create_error_from_exception():
     assert response.body == expected_body
 
 
+def test_request_handler_passes_bytes_to_endpoint() -> None:
+    endpoint = Mock()
+    handler = RequestHandler.__new__(RequestHandler)
+    handler.router = Router()
+    handler.endpoint_handlers = {StartExecutionRoute: endpoint}
+    handler.path = "/start-durable-execution"
+    handler.headers = HTTPMessage()
+    handler.headers["Content-Length"] = "2"
+    handler.rfile = io.BytesIO(b"{}")
+
+    with patch.object(handler, "_send_response"):
+        handler.do_POST()
+
+    assert endpoint.handle.call_args.args[1].body == b"{}"
+
+
 def test_request_handler_error_response_through_public_api():
     """Test error response handling through public do_POST method."""
-    import io
     from unittest.mock import MagicMock
 
     # Create a mock request handler with minimal setup

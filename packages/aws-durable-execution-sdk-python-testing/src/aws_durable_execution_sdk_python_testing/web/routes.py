@@ -410,12 +410,7 @@ class ListDurableExecutionsByFunctionRoute(Route):
 
 
 @dataclass(frozen=True)
-class BytesPayloadRoute(Route):
-    """Base class for routes that handle raw bytes payloads instead of JSON."""
-
-
-@dataclass(frozen=True)
-class CallbackSuccessRoute(BytesPayloadRoute):
+class CallbackSuccessRoute(Route):
     """Route: POST /2025-12-01/durable-execution-callbacks/{callback_id}/succeed"""
 
     callback_id: str
@@ -458,7 +453,7 @@ class CallbackSuccessRoute(BytesPayloadRoute):
 
 
 @dataclass(frozen=True)
-class CallbackFailureRoute(BytesPayloadRoute):
+class CallbackFailureRoute(Route):
     """Route: POST /2025-12-01/durable-execution-callbacks/{callback_id}/fail"""
 
     callback_id: str
