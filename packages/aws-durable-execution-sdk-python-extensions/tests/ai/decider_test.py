@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import threading
 import time
@@ -20,6 +21,7 @@ from aws_durable_execution_sdk_python_extensions.ai import (
     DeciderError,
     DeciderRequest,
     decider,
+    fallback_transport,
 )
 
 
@@ -36,12 +38,22 @@ def noul(probability: float) -> dict[str, Any]:
     return {"type": "noul", "noul": probability}
 
 
-def choice(name: Any) -> dict[str, Any]:
-    return {"type": "choice", "choice": name, "probabilities": {}, "confidence": 0.9}
+def choice(name: Any, probabilities: dict[str, Any] | None = None) -> dict[str, Any]:
+    return {
+        "type": "choice",
+        "choice": name,
+        "probabilities": {} if probabilities is None else probabilities,
+        "confidence": 0.9,
+    }
 
 
-def score(position: Any) -> dict[str, Any]:
-    return {"type": "score", "score": position, "legend": {}, "probabilities": {}}
+def score(position: Any, probabilities: dict[str, Any] | None = None) -> dict[str, Any]:
+    return {
+        "type": "score",
+        "score": position,
+        "legend": {},
+        "probabilities": {} if probabilities is None else probabilities,
+    }
 
 
 class FakeDecider:
@@ -55,7 +67,7 @@ class FakeDecider:
         self.requests: list[DeciderRequest] = []
 
     def __call__(self, request: DeciderRequest) -> Any:
-        self.requests.append(request)
+        self.requests.append(copy.deepcopy(request))
         reply = self.replies.pop(0)
         if isinstance(reply, BaseException):
             raise reply
@@ -567,3 +579,443 @@ def test_the_handler_default_retry_strategy_applies_when_none_is_set() -> None:
     assert json.loads(result.result) == {"error": "busy"}
     # The SDK default would retry a 503. The handler default does not.
     assert len(fake.requests) == 1
+
+
+# ---------------------------------------------------------------------------
+# fallback_transport
+
+
+def test_fallback_uses_the_primary_when_the_top_score_is_high(run_ai: Any) -> None:
+    primary = FakeDecider(
+        answers({"answer": choice("billing", {"billing": 0.9, "sales": 0.1})})
+    )
+    fallback = FakeDecider(
+        answers({"answer": choice("sales", {"billing": 0.1, "sales": 0.9})})
+    )
+    decide = decider(
+        transport=fallback_transport(primary=primary, fallback=fallback, min_score=0.8)
+    )
+
+    value, result = run_ai(
+        lambda context: decide.classify(
+            context, "Which team?", ["billing", "sales"], "x"
+        )
+    )
+
+    assert value == {"result": "billing"}
+    assert len(primary.requests) == 1
+    assert fallback.requests == []
+    assert steps(result) == [("decider.classify", "DeciderClassify")]
+
+
+def test_fallback_keeps_the_primary_when_the_score_equals_min_score(
+    run_ai: Any,
+) -> None:
+    primary = FakeDecider(answers({"answer": choice("a", {"a": 0.8, "b": 0.2})}))
+    fallback = FakeDecider(answers({"answer": choice("b", {"a": 0.1, "b": 0.9})}))
+    decide = decider(
+        transport=fallback_transport(primary=primary, fallback=fallback, min_score=0.8)
+    )
+
+    value, _ = run_ai(lambda context: decide.classify(context, "Q?", ["a", "b"], "x"))
+
+    assert value == {"result": "a"}
+    assert fallback.requests == []
+
+
+def test_fallback_calls_the_fallback_with_the_same_request(run_ai: Any) -> None:
+    primary = FakeDecider(
+        answers({"answer": choice("billing", {"billing": 0.4, "sales": 0.6})})
+    )
+    # The fallback answer is used even though its own top score is below
+    # min_score.
+    fallback = FakeDecider(
+        answers({"answer": choice("sales", {"billing": 0.6, "sales": 0.4})})
+    )
+    decide = decider(
+        transport=fallback_transport(primary=primary, fallback=fallback, min_score=0.8)
+    )
+
+    value, _ = run_ai(
+        lambda context: decide.classify(
+            context, "Which team?", ["billing", "sales"], "x"
+        )
+    )
+
+    assert value == {"result": "sales"}
+    assert len(primary.requests) == 1
+    assert fallback.requests == primary.requests
+
+
+def test_fallback_check_uses_the_top_of_yes_and_no(run_ai: Any) -> None:
+    primary = FakeDecider(answers({"answer": noul(0.4)}))
+    fallback = FakeDecider(answers({"answer": noul(0.95)}))
+    decide = decider(
+        transport=fallback_transport(primary=primary, fallback=fallback, min_score=0.8)
+    )
+
+    value, _ = run_ai(lambda context: decide.check(context, "Urgent?", "x"))
+
+    # 0.4 for yes means 0.6 for no. The top option score is 0.6.
+    assert value == {"result": True}
+    assert len(primary.requests) == 1
+    assert len(fallback.requests) == 1
+
+
+def test_fallback_check_keeps_a_confident_no_on_the_primary(run_ai: Any) -> None:
+    primary = FakeDecider(answers({"answer": noul(0.1)}))
+    fallback = FakeDecider(answers({"answer": noul(0.95)}))
+    decide = decider(
+        transport=fallback_transport(primary=primary, fallback=fallback, min_score=0.8)
+    )
+
+    value, _ = run_ai(lambda context: decide.check(context, "Urgent?", "x"))
+
+    assert value == {"result": False}
+    assert fallback.requests == []
+
+
+def test_fallback_score_uses_the_top_level_probability_not_confidence(
+    run_ai: Any,
+) -> None:
+    primary = FakeDecider(
+        answers(
+            {
+                "answer": {
+                    **score(0, {"0": 0.1, "1": 0.9}),
+                    "confidence": 0.0,
+                }
+            }
+        )
+    )
+    fallback = FakeDecider(answers({"answer": score(1, {"0": 0.9, "1": 0.1})}))
+    decide = decider(
+        transport=fallback_transport(primary=primary, fallback=fallback, min_score=0.8)
+    )
+
+    value, _ = run_ai(
+        lambda context: decide.score(context, "How angry?", ["calm", "mad"], "x")
+    )
+
+    # The score field is 0, but the top level probability is 0.9. So the
+    # primary stays, and confidence 0.0 does not call the fallback.
+    assert value == {"result": 0.0}
+    assert fallback.requests == []
+
+
+def test_fallback_score_uses_the_fallback_when_the_top_level_is_low(
+    run_ai: Any,
+) -> None:
+    primary = FakeDecider(answers({"answer": score(1, {"0": 0.7, "1": 0.3})}))
+    fallback = FakeDecider(answers({"answer": score(1, {"0": 0.1, "1": 0.9})}))
+    decide = decider(
+        transport=fallback_transport(primary=primary, fallback=fallback, min_score=0.8)
+    )
+
+    value, _ = run_ai(
+        lambda context: decide.score(context, "How angry?", ["calm", "mad"], "x")
+    )
+
+    assert value == {"result": 1.0}
+    assert len(fallback.requests) == 1
+
+
+def test_fallback_label_uses_the_lowest_answer_score(run_ai: Any) -> None:
+    # The top scores are 1.0 and 0.79. Their mean is above min_score.
+    primary = FakeDecider(answers({"o0": noul(1.0), "o1": noul(0.79)}))
+    fallback = FakeDecider(answers({"o0": noul(0.9), "o1": noul(0.1)}))
+    decide = decider(
+        transport=fallback_transport(primary=primary, fallback=fallback, min_score=0.8)
+    )
+
+    value, _ = run_ai(
+        lambda context: decide.label(context, "Which topics?", ["a", "b"], "x")
+    )
+
+    assert value == {"result": ["a"]}
+    assert len(primary.requests) == 1
+    assert len(fallback.requests) == 1
+
+
+def test_fallback_keeps_the_primary_when_every_label_is_confident(
+    run_ai: Any,
+) -> None:
+    primary = FakeDecider(answers({"o0": noul(0.95), "o1": noul(0.05)}))
+    fallback = FakeDecider(answers({"o0": noul(0.9), "o1": noul(0.1)}))
+    decide = decider(
+        transport=fallback_transport(primary=primary, fallback=fallback, min_score=0.8)
+    )
+
+    value, _ = run_ai(
+        lambda context: decide.label(context, "Which topics?", ["a", "b"], "x")
+    )
+
+    assert value == {"result": ["a"]}
+    assert fallback.requests == []
+
+
+def test_fallback_reads_a_partial_probability_map(run_ai: Any) -> None:
+    # Missing option keys are not checked. The one score is valid.
+    primary = FakeDecider(answers({"answer": choice("a", {"a": 0.9})}))
+    fallback = FakeDecider(answers({"answer": choice("b", {"a": 0.1, "b": 0.9})}))
+    decide = decider(
+        transport=fallback_transport(primary=primary, fallback=fallback, min_score=0.95)
+    )
+
+    value, _ = run_ai(lambda context: decide.classify(context, "Q?", ["a", "b"], "x"))
+
+    assert value == {"result": "b"}
+    assert len(fallback.requests) == 1
+
+
+def test_fallback_keeps_the_primary_for_empty_probabilities(run_ai: Any) -> None:
+    primary = FakeDecider(answers({"answer": choice("a")}))
+    fallback = FakeDecider(answers({"answer": choice("b", {"a": 0.1, "b": 0.9})}))
+    decide = decider(
+        transport=fallback_transport(primary=primary, fallback=fallback, min_score=0.95)
+    )
+
+    value, _ = run_ai(lambda context: decide.classify(context, "Q?", ["a", "b"], "x"))
+
+    assert value == {"result": "a"}
+    assert fallback.requests == []
+
+
+@pytest.mark.parametrize(
+    "probabilities",
+    [
+        {"a": 0.9, "b": "high"},
+        {"a": 0.9, "b": False},
+        {"a": 0.9, "b": float("nan")},
+        {"a": 0.9, "b": float("inf")},
+        {"a": 0.9, "b": 10**1000},
+    ],
+)
+def test_fallback_keeps_the_primary_for_an_invalid_probability(
+    run_ai: Any, probabilities: dict[str, Any]
+) -> None:
+    primary = FakeDecider(answers({"answer": choice("a", probabilities)}))
+    fallback = FakeDecider(answers({"answer": choice("b", {"a": 0.1, "b": 0.9})}))
+    decide = decider(
+        transport=fallback_transport(primary=primary, fallback=fallback, min_score=0.95)
+    )
+
+    value, _ = run_ai(lambda context: decide.classify(context, "Q?", ["a", "b"], "x"))
+
+    assert value == {"result": "a"}
+    assert fallback.requests == []
+
+
+def test_fallback_uses_a_finite_score_outside_zero_to_one(run_ai: Any) -> None:
+    primary = FakeDecider(answers({"answer": choice("a", {"a": -0.5, "b": -0.25})}))
+    fallback = FakeDecider(answers({"answer": choice("b", {"a": 0.1, "b": 0.9})}))
+    decide = decider(
+        transport=fallback_transport(primary=primary, fallback=fallback, min_score=0.0)
+    )
+
+    value, _ = run_ai(lambda context: decide.classify(context, "Q?", ["a", "b"], "x"))
+
+    # The top score is -0.25. Clamping the values to 0 or rejecting them
+    # would keep the primary.
+    assert value == {"result": "b"}
+    assert len(fallback.requests) == 1
+
+
+def test_fallback_keeps_the_primary_when_noul_is_missing(run_ai: Any) -> None:
+    primary = FakeDecider(answers({"answer": {"type": "noul"}}))
+    fallback = FakeDecider(answers({"answer": noul(0.95)}))
+    decide = decider(
+        transport=fallback_transport(
+            primary=primary, fallback=fallback, min_score=0.95
+        ),
+        retry_strategy=no_retry,
+    )
+
+    value, _ = run_ai(lambda context: decide.check(context, "Q?", "x"))
+
+    assert value["error"] == "DeciderInvalidResponseError"
+    assert fallback.requests == []
+
+
+def test_fallback_huge_noul_is_an_invalid_reply_not_a_fallback(run_ai: Any) -> None:
+    primary = FakeDecider(answers({"answer": noul(10**1000)}))
+    fallback = FakeDecider(answers({"answer": noul(0.95)}))
+    decide = decider(
+        transport=fallback_transport(primary=primary, fallback=fallback, min_score=0.8),
+        retry_strategy=no_retry,
+    )
+
+    value, _ = run_ai(lambda context: decide.check(context, "Q?", "x"))
+
+    assert value["error"] == "DeciderInvalidResponseError"
+    assert fallback.requests == []
+
+
+def test_fallback_huge_score_position_is_an_invalid_reply_not_a_fallback(
+    run_ai: Any,
+) -> None:
+    primary = FakeDecider(answers({"answer": score(10**1000, {"0": 0.9})}))
+    fallback = FakeDecider(answers({"answer": score(1, {"0": 0.1, "1": 0.9})}))
+    decide = decider(
+        transport=fallback_transport(primary=primary, fallback=fallback, min_score=0.8),
+        retry_strategy=no_retry,
+    )
+
+    value, _ = run_ai(
+        lambda context: decide.score(context, "How angry?", ["calm", "mad"], "x")
+    )
+
+    assert value["error"] == "DeciderInvalidResponseError"
+    assert fallback.requests == []
+
+
+def test_fallback_keeps_the_primary_when_a_label_answer_is_missing(
+    run_ai: Any,
+) -> None:
+    # o0 is low. Only the missing o1 keeps the reply with the primary.
+    primary = FakeDecider(answers({"o0": noul(0.4)}))
+    fallback = FakeDecider(answers({"o0": noul(0.9), "o1": noul(0.1)}))
+    decide = decider(
+        transport=fallback_transport(primary=primary, fallback=fallback, min_score=0.8),
+        retry_strategy=no_retry,
+    )
+
+    value, _ = run_ai(lambda context: decide.label(context, "Q?", ["a", "b"], "x"))
+
+    assert value["error"] == "DeciderInvalidResponseError"
+    assert fallback.requests == []
+
+
+def test_fallback_does_not_hide_a_choice_without_a_choice_field(
+    run_ai: Any,
+) -> None:
+    primary = FakeDecider(
+        answers({"answer": {"type": "choice", "probabilities": {"a": 0.2, "b": 0.7}}})
+    )
+    fallback = FakeDecider(answers({"answer": choice("b", {"a": 0.1, "b": 0.9})}))
+    decide = decider(
+        transport=fallback_transport(primary=primary, fallback=fallback, min_score=0.8),
+        retry_strategy=no_retry,
+    )
+
+    value, _ = run_ai(lambda context: decide.classify(context, "Q?", ["a", "b"], "x"))
+
+    assert value["error"] == "DeciderInvalidResponseError"
+    assert fallback.requests == []
+
+
+def test_fallback_does_not_hide_a_choice_outside_the_options(run_ai: Any) -> None:
+    primary = FakeDecider(answers({"answer": choice("other", {"a": 0.2, "b": 0.7})}))
+    fallback = FakeDecider(answers({"answer": choice("b", {"a": 0.1, "b": 0.9})}))
+    decide = decider(
+        transport=fallback_transport(primary=primary, fallback=fallback, min_score=0.8),
+        retry_strategy=no_retry,
+    )
+
+    value, _ = run_ai(lambda context: decide.classify(context, "Q?", ["a", "b"], "x"))
+
+    assert value["error"] == "DeciderInvalidResponseError"
+    assert fallback.requests == []
+
+
+def test_fallback_does_not_hide_a_score_without_a_score_field(run_ai: Any) -> None:
+    primary = FakeDecider(
+        answers({"answer": {"type": "score", "probabilities": {"0": 0.2, "1": 0.7}}})
+    )
+    fallback = FakeDecider(answers({"answer": score(1, {"0": 0.1, "1": 0.9})}))
+    decide = decider(
+        transport=fallback_transport(primary=primary, fallback=fallback, min_score=0.8),
+        retry_strategy=no_retry,
+    )
+
+    value, _ = run_ai(
+        lambda context: decide.score(context, "How angry?", ["calm", "mad"], "x")
+    )
+
+    assert value["error"] == "DeciderInvalidResponseError"
+    assert fallback.requests == []
+
+
+def test_fallback_does_not_hide_a_score_outside_the_scale(run_ai: Any) -> None:
+    primary = FakeDecider(answers({"answer": score(2, {"0": 0.2, "1": 0.7})}))
+    fallback = FakeDecider(answers({"answer": score(1, {"0": 0.1, "1": 0.9})}))
+    decide = decider(
+        transport=fallback_transport(primary=primary, fallback=fallback, min_score=0.8),
+        retry_strategy=no_retry,
+    )
+
+    value, _ = run_ai(
+        lambda context: decide.score(context, "How angry?", ["calm", "mad"], "x")
+    )
+
+    assert value["error"] == "DeciderInvalidResponseError"
+    assert fallback.requests == []
+
+
+def test_fallback_primary_error_surfaces_unchanged(run_ai: Any) -> None:
+    primary = FakeDecider(DeciderError(message="primary failed", status=503))
+    fallback = FakeDecider(answers({"answer": choice("a", {"a": 1.0})}))
+    decide = decider(
+        transport=fallback_transport(primary=primary, fallback=fallback, min_score=0.8),
+        retry_strategy=no_retry,
+    )
+
+    value, _ = run_ai(lambda context: decide.classify(context, "Q?", ["a", "b"], "x"))
+
+    assert value["error"] == "DeciderError"
+    assert value["message"] == "primary failed"
+    assert value["status"] == 503
+    assert fallback.requests == []
+
+
+def test_fallback_error_surfaces_unchanged(run_ai: Any) -> None:
+    primary = FakeDecider(answers({"answer": choice("a", {"a": 0.2, "b": 0.7})}))
+    fallback = FakeDecider(DeciderError(message="fallback failed", status=422))
+    decide = decider(
+        transport=fallback_transport(primary=primary, fallback=fallback, min_score=0.8),
+        retry_strategy=no_retry,
+    )
+
+    value, _ = run_ai(lambda context: decide.classify(context, "Q?", ["a", "b"], "x"))
+
+    assert value["error"] == "DeciderError"
+    assert value["message"] == "fallback failed"
+    assert value["status"] == 422
+    assert len(primary.requests) == 1
+    assert len(fallback.requests) == 1
+
+
+def test_an_invalid_fallback_reply_is_not_retried_by_the_fallback(
+    run_ai: Any,
+) -> None:
+    primary = FakeDecider(answers({"answer": choice("a", {"a": 0.2, "b": 0.7})}))
+    fallback = FakeDecider(answers({"answer": {"type": "choice", "probabilities": {}}}))
+    decide = decider(
+        transport=fallback_transport(primary=primary, fallback=fallback, min_score=0.8),
+        retry_strategy=no_retry,
+    )
+
+    value, _ = run_ai(lambda context: decide.classify(context, "Q?", ["a", "b"], "x"))
+
+    assert value["error"] == "DeciderInvalidResponseError"
+    assert len(fallback.requests) == 1
+
+
+def test_fallback_replay_calls_each_transport_once(run_ai: Any) -> None:
+    primary = FakeDecider(answers({"answer": choice("a", {"a": 0.2, "b": 0.7})}))
+    fallback = FakeDecider(answers({"answer": choice("b", {"a": 0.1, "b": 0.9})}))
+    decide = decider(
+        transport=fallback_transport(primary=primary, fallback=fallback, min_score=0.8)
+    )
+
+    def body(context: Any) -> Any:
+        answer = decide.classify(context, "Q?", ["a", "b"], "x")
+        # The wait ends the invocation. The next one replays the step.
+        context.wait(Duration.from_seconds(1))
+        return answer
+
+    value, _ = run_ai(body)
+
+    assert value == {"result": "b"}
+    assert len(primary.requests) == 1
+    assert len(fallback.requests) == 1

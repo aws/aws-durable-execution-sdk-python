@@ -51,6 +51,105 @@ def _answers_of(response: Any) -> _Answers:
     return answers
 
 
+def _score_value(value: Any) -> float | None:
+    """Return ``value`` as a finite float, or ``None`` when it is not one."""
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+    try:
+        number = float(value)
+    except OverflowError:
+        # A huge JSON integer does not fit a float.
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _answer_top_score(question: Any, answer: Any) -> float | None:
+    """Return the highest probability that one answer gives to an option.
+
+    A ``noul`` answer has two options, yes and no. A ``choice`` or ``score``
+    answer lists the probability of each option in ``probabilities``. The map
+    must be non-empty, and every value must be a finite number. Extra or
+    missing option keys are not checked.
+
+    The answer must also be one that :func:`decider` can parse. Otherwise a
+    malformed primary reply would become a fallback call instead of the
+    decider's normal reply error.
+    """
+    if not isinstance(question, dict) or not isinstance(answer, dict):
+        return None
+    kind = question.get("type")
+    if kind != answer.get("type"):
+        return None
+    if kind == "noul":
+        yes = _score_value(answer.get("noul"))
+        if yes is None or yes < -_SCORE_TOLERANCE or yes > 1 + _SCORE_TOLERANCE:
+            return None
+        return max(yes, 1.0 - yes)
+    if kind == "choice":
+        criteria = question.get("criteria")
+        chosen = answer.get("choice")
+        if (
+            not isinstance(criteria, dict)
+            or not isinstance(chosen, str)
+            or match_option(list(criteria), chosen) is None
+        ):
+            return None
+        return _probability_top_score(answer.get("probabilities"))
+    if kind == "score":
+        criteria = question.get("criteria")
+        position = _score_value(answer.get("score"))
+        if (
+            position is None
+            or not isinstance(criteria, list)
+            or not criteria
+            or position < -_SCORE_TOLERANCE
+            or position > len(criteria) - 1 + _SCORE_TOLERANCE
+        ):
+            return None
+        return _probability_top_score(answer.get("probabilities"))
+    return None
+
+
+def _probability_top_score(probabilities: Any) -> float | None:
+    """Return the highest finite value in a non-empty probability map."""
+    if not isinstance(probabilities, dict) or not probabilities:
+        return None
+    scores: list[float] = []
+    for value in probabilities.values():
+        score = _score_value(value)
+        if score is None:
+            return None
+        scores.append(score)
+    return max(scores)
+
+
+def _top_option_score(request: DeciderRequest, response: Any) -> float | None:
+    """Return the top option score of a reply, or ``None`` when it has none.
+
+    The score is the lowest top option score among the answers that
+    ``request`` asks for, so one uncertain answer is enough to call a
+    fallback. A reply with a missing answer, an answer of another type, an
+    answer the decider cannot parse, or an answer with no valid score has
+    none.
+    """
+    questions = request.get("questions")
+    if (
+        not isinstance(questions, dict)
+        or not isinstance(response, dict)
+        or not isinstance(response.get("answers"), dict)
+    ):
+        return None
+    # The guard above keeps a malformed reply on the normal parse path.
+    answers = _answers_of(response)
+    lowest: float | None = None
+    for key, question in questions.items():
+        score = _answer_top_score(question, answers.get(key))
+        if score is None:
+            return None
+        lowest = score if lowest is None else min(lowest, score)
+    return lowest
+
+
 def _number_field(answer: Any, kind: str, field: str) -> float:
     value = answer.get(field) if isinstance(answer, dict) else None
     if (
@@ -58,10 +157,16 @@ def _number_field(answer: Any, kind: str, field: str) -> float:
         or answer.get("type") != kind
         or isinstance(value, bool)
         or not isinstance(value, int | float)
-        or not math.isfinite(value)
     ):
         raise invalid(f'The decision model\'s "{field}" is not a number.')
-    return float(value)
+    try:
+        number = float(value)
+    except OverflowError:
+        # A huge JSON integer does not fit a float.
+        number = math.inf
+    if not math.isfinite(number):
+        raise invalid(f'The decision model\'s "{field}" is not a number.')
+    return number
 
 
 def _probability(answer: Any) -> float:

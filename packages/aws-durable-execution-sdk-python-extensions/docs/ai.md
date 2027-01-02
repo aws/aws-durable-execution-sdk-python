@@ -76,6 +76,57 @@ decide = decider(transport=my_transport)
 
 The step calls the transport directly and sets no deadline of its own. So a transport that can hang needs its own timeout.
 
+### `fallback_transport()` for `decider()`
+
+`fallback_transport(*, primary=..., fallback=..., min_score=...)` wraps two decider transports. It sends each request to `primary` first. If the reply's top option score is below `min_score`, it sends the same request to `fallback` once and returns that reply. Use it to ask a local model first and an external model only when the local answer is not confident enough:
+
+```python
+from aws_durable_execution_sdk_python_extensions.ai import (
+    decider,
+    fallback_transport,
+    inline_transport,
+    sagemaker_transport,
+)
+
+decide = decider(
+    transport=fallback_transport(
+        primary=inline_transport("/opt/model"),
+        fallback=sagemaker_transport("strands-decider-2b-qwen3-5-v1-2610"),
+        min_score=0.8,
+    )
+)
+```
+
+- `primary` and `fallback` must both accept the same `POST /v1/systemone` request. The request, including its `model` field, goes to `fallback` unchanged. An LLM transport is not a decider transport.
+- `min_score` is required and is documented as 0 to 1. The transport does not check it. A value outside that range only changes when the fallback fires.
+- The fallback reply is returned as it is, whatever its own score.
+- Both calls run inside the one decider step. A replay returns the checkpointed answer and calls neither transport. A retry is different: a failed step attempt can run both calls again under the step's retry strategy.
+- The transport contract has no cancellation signal. A call that can hang needs its own timeout, like every other transport.
+
+The wrapper reads these fields of the primary reply:
+
+| Request question | Fields read | Top option score | Missing or invalid field |
+|---|---|---|---|
+| `noul` (`check`, each `label` answer) | `noul` | `max(noul, 1 - noul)` | No score |
+| `choice` (`classify`) | `probabilities` | Highest value | No score |
+| `score` (`score`) | `probabilities` | Highest level probability, not `confidence` | No score |
+
+For `label`, the reply's top option score is the lowest of its answers' scores, so one uncertain label calls the fallback. A value in `probabilities` is valid when it is a finite number and not a boolean. Its range is not checked. `probabilities` must be non-empty, and every value must be valid. Extra option keys and missing option keys are not checked. Every question in the request must have an answer of the same type that the decider can parse: a choice must name one of the options, and a score position must be on the scale. A missing answer, a different type, or an answer the decider cannot parse has no score.
+
+A reply with no valid score stays with `primary`, and `decider()` parses it normally. So a malformed primary reply does not become a fallback call.
+
+The wrapper adds no error conversion or retry:
+
+| Case | Wrapper behavior | Caller-visible result |
+|---|---|---|
+| Primary throws | Do not call fallback; rethrow | Existing step retry, then the primary error |
+| Primary has no valid score | Return the primary reply unchanged | `decider()` parses it normally; it may return an answer or raise its normal reply error |
+| Primary score below `min_score` | Call fallback once with the same request | Parse the fallback reply with the same operation and `threshold` |
+| Fallback throws | Rethrow | Existing step retry, then the fallback error |
+| Fallback reply has an invalid shape | Return it to `decider()` | The normal reply error; no second fallback |
+| Fallback reply is valid but low confidence | Return it | Use the fallback answer |
+| Step retries after either call fails | Repeat the attempt under the strategy | No extra wrapper retry logic |
+
 ### `llm()` arguments
 
 `llm(transport=None, *, max_tokens=1024, retry_strategy=None)` takes:

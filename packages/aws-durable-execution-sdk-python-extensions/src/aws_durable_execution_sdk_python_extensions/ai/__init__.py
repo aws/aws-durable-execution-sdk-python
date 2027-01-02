@@ -16,6 +16,8 @@ The exports match ``@aws/durable-execution-sdk-js-extensions/ai``:
 - :func:`agentcore_transport`, :func:`sagemaker_transport`, and
   :func:`lambda_transport` reach a Strands Decider on AWS.
 - :func:`inline_transport` runs a pointer-head model in the function's process.
+- :func:`fallback_transport` asks a primary transport first, and a fallback
+  transport when the primary reply's top option score is too low.
 """
 
 from aws_durable_execution_sdk_python_extensions.ai.decider import Decider, decider
@@ -26,6 +28,7 @@ from aws_durable_execution_sdk_python_extensions.ai.errors import (
     LlmMaxTokensError,
     LlmStoppedError,
 )
+from aws_durable_execution_sdk_python_extensions.ai.fallback import fallback_transport
 from aws_durable_execution_sdk_python_extensions.ai.inline import inline_transport
 from aws_durable_execution_sdk_python_extensions.ai.llm import (
     DEFAULT_LLM_MODEL_ID,
@@ -68,6 +71,7 @@ __all__ = [
     "agentcore_transport",
     "bedrock_transport",
     "decider",
+    "fallback_transport",
     "inline_transport",
     "lambda_transport",
     "llm",
